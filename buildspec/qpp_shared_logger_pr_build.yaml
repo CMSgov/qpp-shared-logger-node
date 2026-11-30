@@ -80,7 +80,7 @@ phases:
         # Check the build status and set the slack message to reflect pass or fail status
         - test -f coverage/cobertura-coverage.xml
         - echo "Uploading coverage reports to S3..."
-        - 'aws s3 cp coverage/ "s3://${CODE_COVERAGE_BUCKET}/code-coverage-report/${GITHUB_REPO_NAME}/${CODEBUILD_BUILD_ID}/coverage/" --recursive || echo "S3 upload skipped"'
+        - 'aws s3 cp coverage/ "s3://${QPP_SHARED_LOGGER_NODE_BUCKET}/code-coverage-report/${GITHUB_REPO_NAME}/${CODEBUILD_BUILD_ID}/coverage/" --recursive || echo "S3 upload skipped"'
 
         - echo "Code build exit number (1 is success, 0 is failed) = $CODEBUILD_BUILD_SUCCEEDING"
         - |
