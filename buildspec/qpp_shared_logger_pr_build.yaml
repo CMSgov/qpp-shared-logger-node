@@ -5,10 +5,10 @@ env:
       SONAR_ORGANIZATION: "cmsgov"
       SONAR_HOST_URL: "https://sonarqube.cloud.cms.gov"
       GITHUB_REPO_NAME: "qpp-shared-logger-node"
+      COVERAGE_THRESHOLD: "90"
 
     parameter-store:
       SONARQUBE_TOKEN: "/global/sonarqube_token"
-
     secrets-manager:
       REPO_PAT: "arn:aws:secretsmanager:us-east-1:863249929524:secret:qpp/qppa/github/token/automation-bhLO2e:GITHUB_TOKEN"
 
@@ -23,6 +23,9 @@ phases:
         - echo "npm version:"; npm -v
         - BRANCH_STATUS_URL="https://api.github.com/repos/CMSgov/${GITHUB_REPO_NAME}/statuses"
         - echo "${BRANCH_STATUS_URL}"
+        - SONAR_PROJECT=$(echo "${GITHUB_REPO_NAME}")
+        - echo "${SONAR_PROJECT}"
+        - npm install -g sonarqube-scanner
         - |
           CURL_PAYLOAD=$( jq -n \
             --arg state "pending" \
@@ -39,10 +42,6 @@ phases:
             -H "Authorization: Bearer ${REPO_PAT}" \
             "${BRANCH_STATUS_URL}/${CODEBUILD_RESOLVED_SOURCE_VERSION}" \
             -d "${CURL_PAYLOAD}"
-        - node -v
-        - SONAR_PROJECT=$(echo "${GITHUB_REPO_NAME}")
-        - echo "${SONAR_PROJECT}"
-        - npm install -g sonarqube-scanner
 
     build:
       commands:
@@ -50,15 +49,12 @@ phases:
         - echo "Running linter (ESLint)..."
         - npm run lint
         - echo "✓ Linting passed"
-
         # Create coverage directory (may already exist, but ensure it)
         - mkdir -p coverage
-
         # Execute Unit Tests with coverage
         - echo "Executing unit tests with coverage..."
         - npm run test
         - echo "✓ Tests passed"
-
         # Verify coverage file exists
         - |
           if [ ! -f coverage/cobertura-coverage.xml ]; then
@@ -66,6 +62,9 @@ phases:
             exit 1
           fi
         - echo "✓ Coverage file verified"
+        # Fails the build if line coverage is below the threshold
+        - npx nyc check-coverage --lines ${COVERAGE_THRESHOLD}
+        - echo "✓ Coverage check passed (>= ${COVERAGE_THRESHOLD}%)"
         # SonarQube/Quality gate Analysis
         - |
           sonar-scanner-npm \
