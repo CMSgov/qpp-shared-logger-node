@@ -1,0 +1,26 @@
+version: 0.2
+
+env:
+  secrets-manager:
+    GH_PAT: "arn:aws:secretsmanager:us-east-1:863249929524:secret:qpp/qppa/github/token/automation-bhLO2e:GITHUB_TOKEN"
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.12
+    commands:
+      - pip install uv
+      - cd $CODEBUILD_SRC_DIR/buildspec/draft_release && uv sync --frozen
+
+  pre_build:
+    commands:
+      - echo "Starting draft release process on $(date)"
+
+  build:
+    commands:
+      - echo "Generating draft release..."
+      - cd $CODEBUILD_SRC_DIR/buildspec/draft_release && GITHUB_TOKEN=$GH_PAT uv run python -m draft_release
+
+  post_build:
+    commands:
+      - echo "Draft release updated on $(date)"

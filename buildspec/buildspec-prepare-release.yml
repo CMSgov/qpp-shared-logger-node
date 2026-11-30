@@ -1,0 +1,75 @@
+version: 0.2
+
+# Manually started logger release preparation job. Selects the current eligible draft
+# GitHub release and opens a version-update PR into `develop`. Does not
+# publish to npm, create a tag, or merge the PR -- see buildspec-publish.yml
+# for the publish job, which runs automatically once this PR is merged.
+
+env:
+  secrets-manager:
+    GH_PAT: "arn:aws:secretsmanager:us-east-1:863249929524:secret:qpp/qppa/github/token/automation-bhLO2e:GITHUB_TOKEN"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 22
+      python: 3.12
+
+  pre_build:
+    commands:
+      - echo "Running preflight checks..."
+      - |
+        set -e
+        HTTP_STATUS=$(curl -s -o /tmp/preflight_repo.json -w "%{http_code}" \
+          -H "Authorization: Bearer ${GH_PAT}" \
+          -H "Accept: application/vnd.github+json" \
+          https://api.github.com/repos/CMSgov/qpp-shared-logger-node)
+        if [ "$HTTP_STATUS" != "200" ]; then
+          echo "PREFLIGHT FAILED: GH_PAT could not authenticate to the GitHub API (HTTP $HTTP_STATUS)."
+          cat /tmp/preflight_repo.json
+          exit 1
+        fi
+        git remote set-url origin "https://x-access-token:${GH_PAT}@github.com/CMSgov/qpp-shared-logger-node.git"
+      - echo "Configuring git..."
+      - git config user.name "CodeBuild"
+      - git config user.email "codebuild@cms.gov"
+      - echo "Selecting eligible draft release..."
+      - python3 scripts/prepare_release.py select > /tmp/prepare_release.env
+      - cat /tmp/prepare_release.env
+
+  build:
+    commands:
+      - |
+        set -e
+        set -a && . /tmp/prepare_release.env && set +a
+
+        if [ "$REUSE" = "1" ]; then
+          echo "Preparation source is unchanged; reusing existing PR: $PR_URL"
+          touch /tmp/reused
+        else
+          echo "Preparing release $RELEASE_BRANCH from develop@$DEVELOP_SHA..."
+          git fetch origin develop
+          git checkout -B "$RELEASE_BRANCH" "$DEVELOP_SHA"
+
+          echo "Updating version in package.json and package-lock.json..."
+          jq --arg version "$VERSION" '.version = $version' package.json > temp.json && mv temp.json package.json
+          jq --arg version "$VERSION" '.version = $version | .packages[""].version = $version' package-lock.json > temp-lock.json && mv temp-lock.json package-lock.json
+
+          git add package.json package-lock.json
+          git commit -m "Prepare release v${VERSION}"
+          git push --force-with-lease origin "$RELEASE_BRANCH"
+
+          echo "Opening version-update PR into develop..."
+          python3 scripts/prepare_release.py open-pr
+        fi
+        set +e
+
+  post_build:
+    commands:
+      - |
+        if [ -f /tmp/reused ]; then
+          echo "Nothing further to do; the existing preparation PR is still up to date."
+        else
+          . /tmp/prepare_release.env
+          echo "Prepared release v${VERSION} on $(date). Awaiting developer review and merge of $(cat /tmp/prepare_release_pr_url 2>/dev/null || echo "$RELEASE_BRANCH")."
+        fi

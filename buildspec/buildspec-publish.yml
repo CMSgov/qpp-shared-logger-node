@@ -1,0 +1,166 @@
+version: 0.2
+
+# Job 2 of 2. Triggered automatically by a merged preparation PR (release/vX.Y.Z
+# -> develop, labeled release-pr). Never pushes to develop or master directly:
+# version changes already entered develop via the reviewed PR (see
+# buildspec-prepare-release.yml). This job only verifies that merge, checks
+# out the exact merge commit, publishes to npm, then tags/finalizes the
+# preserved GitHub draft and opens a promotion PR into master.
+
+env:
+  parameter-store:
+    # NPM_TOKEN: "/qpp-shared-logger-node/npm-token"
+    NPM_TOKEN: "/qpp-data-types/npm-token"
+    
+  secrets-manager:
+    GH_PAT: "arn:aws:secretsmanager:us-east-1:863249929524:secret:qpp/qppa/github/token/automation-bhLO2e:GITHUB_TOKEN"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 22
+      python: 3.12
+
+  pre_build:
+    commands:
+      - echo "Running preflight checks..."
+      - |
+        set -e
+        HTTP_STATUS=$(curl -s -o /tmp/preflight_repo.json -w "%{http_code}" \
+          -H "Authorization: Bearer ${GH_PAT}" \
+          -H "Accept: application/vnd.github+json" \
+          https://api.github.com/repos/CMSgov/qpp-shared-logger-node)
+        if [ "$HTTP_STATUS" != "200" ]; then
+          echo "PREFLIGHT FAILED: GH_PAT could not authenticate to the GitHub API (HTTP $HTTP_STATUS)."
+          cat /tmp/preflight_repo.json
+          exit 1
+        fi
+
+        git remote set-url origin "https://x-access-token:${GH_PAT}@github.com/CMSgov/qpp-shared-logger-node.git"
+        PROBE_REF="__preflight_$(printf '%s' "$CODEBUILD_BUILD_ID" | tr ': /' '_')__"
+        if ! git push --dry-run origin "HEAD:refs/heads/${PROBE_REF}" 2>/tmp/preflight_push.log; then
+          echo "PREFLIGHT FAILED: GH_PAT lacks push (contents:write) permission on the repo."
+          cat /tmp/preflight_push.log
+          exit 1
+        fi
+        echo "Preflight checks passed. (pull-requests:write permission is validated later when the promotion PR is opened.)"
+      - echo "Configuring npm registry..."
+      - |
+        # Write auth to the user-level .npmrc (not the repo's tracked .npmrc)
+        # so it survives the commit checkout below
+        echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" >> ~/.npmrc
+      - echo "Configuring git..."
+      - git config user.name "CodeBuild"
+      - git config user.email "codebuild@cms.gov"
+      - echo "Resolving triggering PR number..."
+      - |
+        set -e
+        if [ -n "${PR_NUMBER}" ]; then
+          echo "Using manually supplied PR_NUMBER=${PR_NUMBER}."
+        else
+          case "${CODEBUILD_WEBHOOK_TRIGGER}" in
+            pr/*)
+              PR_NUMBER="${CODEBUILD_WEBHOOK_TRIGGER#pr/}"
+              export PR_NUMBER
+              echo "Resolved PR_NUMBER=${PR_NUMBER} from CODEBUILD_WEBHOOK_TRIGGER."
+              ;;
+            *)
+              echo "ERROR: no PR_NUMBER supplied and CODEBUILD_WEBHOOK_TRIGGER ('${CODEBUILD_WEBHOOK_TRIGGER}') is not a PR trigger."
+              echo "Publication requires a verified merged preparation PR; refusing to proceed without one."
+              exit 1
+              ;;
+          esac
+        fi
+      - echo "Verifying merged preparation PR..."
+      - python3 scripts/publish_release.py verify > /tmp/publish_release.env
+      - cat /tmp/publish_release.env
+
+  build:
+    commands:
+      - |
+        set -e
+        set -a
+        . /tmp/publish_release.env
+        set +a
+
+        echo "Fetching develop and checking out the exact merge commit ${MERGE_SHA}..."
+        git fetch origin develop
+        git checkout "$MERGE_SHA"
+
+        echo "Verifying package.json version matches the verified PR's version..."
+        PKG_VERSION=$(jq -r '.version' package.json)
+        if [ "$PKG_VERSION" != "$VERSION" ]; then
+          echo "ERROR: package.json version ($PKG_VERSION) does not match the verified PR version ($VERSION)."
+          exit 1
+        fi
+
+        echo "Checking npm registry for an existing v${VERSION}..."
+        NPM_PACKAGE="$(jq -er '.name' package.json)@${VERSION}"
+        NPM_VIEW_EXIT=0
+        NPM_VIEW_OUTPUT=$(npm view "$NPM_PACKAGE" version 2>&1) || NPM_VIEW_EXIT=$?
+        SKIP_NPM_PUBLISH=0
+        if [ $NPM_VIEW_EXIT -eq 0 ] && [ -n "$NPM_VIEW_OUTPUT" ]; then
+          echo "Version ${VERSION} already exists on the npm registry; checking whether it matches this verified commit (resumable) or conflicts..."
+          NPM_GIT_HEAD=$(npm view "$NPM_PACKAGE" gitHead)
+          NPM_STATE=$(NPM_GIT_HEAD="$NPM_GIT_HEAD" python3 scripts/publish_release.py check-npm-state)
+          if [ "$NPM_STATE" != "resume" ]; then
+            echo "ERROR: Could not verify existing npm version ${VERSION} and Git tag against $MERGE_SHA. Stopping for developer investigation."
+            exit 1
+          fi
+          echo "Existing npm version matches this verified merge commit; resuming a prior partial release (skipping npm publish)."
+          SKIP_NPM_PUBLISH=1
+        elif [ $NPM_VIEW_EXIT -ne 0 ] && ! echo "$NPM_VIEW_OUTPUT" | grep -qi "E404"; then
+          echo "ERROR: uncertain npm registry response while checking for an existing version. Stopping for developer investigation."
+          echo "$NPM_VIEW_OUTPUT"
+          exit 1
+        else
+          echo "No existing v${VERSION} found on the registry; proceeding."
+        fi
+
+        if [ "$SKIP_NPM_PUBLISH" = "1" ]; then
+          echo "Skipping npm publish (already published for this exact commit)."
+        elif [ "$RELEASE_ALREADY_PUBLISHED" = "1" ]; then
+          echo "ERROR: GitHub release v${VERSION} is already published but its npm version is missing."
+          exit 1
+        else
+          npm ci
+          echo "Publishing to NPM..."
+          npm publish --access public
+        fi
+        touch /tmp/build_succeeded
+
+  post_build:
+    commands:
+      - |
+        set -e
+        if [ ! -f /tmp/build_succeeded ]; then
+          echo "ERROR: build phase did not complete successfully; skipping tag/release/promotion PR/notifications."
+          exit 1
+        fi
+        set -a
+        . /tmp/publish_release.env
+        set +a
+
+        if [ "$RELEASE_ALREADY_PUBLISHED" != "1" ]; then
+          echo "Creating tag and finalizing the GitHub release..."
+          python3 scripts/publish_release.py finalize-release
+        fi
+
+        echo "Pushing release branch for the promotion PR, pinned to the published commit..."
+        RELEASE_BRANCH="release/v${VERSION}"
+        git checkout -B "$RELEASE_BRANCH" "$MERGE_SHA"
+        git push --force-with-lease origin "$RELEASE_BRANCH"
+
+        echo "Opening promotion PR into master..."
+        python3 scripts/publish_release.py open-promotion-pr
+        PROMOTION_PR_URL=$(cat /tmp/promotion_pr_url)
+        echo "NOTE: master is protected -- a human must review and merge this PR manually once the required status check passes."
+
+        if [ -n "${SLACK_WEBHOOK_URL}" ]; then
+          curl -s -X POST -H 'Content-type: application/json' \
+            --data "{\"channel\":\"p-qppsf-api\",\"username\":\"releaseNotify\",\"text\":\"\`qpp-shared-logger-node\` v${VERSION} published to npm. Promotion PR to master opened: ${PROMOTION_PR_URL}\"}" \
+            "${SLACK_WEBHOOK_URL}"
+          echo "Slack notification sent"
+        fi
+
+        echo "Publish completed for version $VERSION on $(date)"
