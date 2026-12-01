@@ -2,6 +2,8 @@ version: 2
 updates:
   - package-ecosystem: "npm"
     directory: "/"
+    target-branch: "develop"
+    labels: ["notes:dependencies", "version:patch"]
     open-pull-requests-limit: 3
     schedule:
       interval: "daily"

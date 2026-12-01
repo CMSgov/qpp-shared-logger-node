@@ -3,3 +3,7 @@ example
 coverage
 build
 .idea
+buildspec
+scripts
+docs
+.superpowers

@@ -60,14 +60,15 @@ Before you submit your Pull Request (PR) consider the following guidelines:
     git push
     ```
 
-* In GitHub, send a pull request from your fork to `CMSgov/qpp-shared-logger-node:master`.
+* In GitHub, send a pull request from your fork to `CMSgov/qpp-shared-logger-node:develop`.
+* Add one release-notes label (`notes:feature`, `notes:enhancement`, `notes:bug-fix`, `notes:chore`, or `notes:dependencies`) and one version label (`version:patch`, `version:minor`, or `version:major`). If you cannot apply labels, ask a maintainer to add them.
 * If we suggest changes then:
   * Make the required updates.
   * Re-run the full test suites to ensure tests are still passing.
   * Rebase your branch and force push to your GitHub repository (this will update your Pull Request):
 
     ```shell
-    git rebase master -i
+     git rebase develop -i
     git push -f
     ```
 
@@ -84,10 +85,10 @@ from the main (upstream) repository:
     git push origin --delete my-fix-branch
     ```
 
-* Check out the master branch:
+* Check out the develop branch:
 
     ```shell
-    git checkout master -f
+     git checkout develop
     ```
 
 * Delete the local branch:
@@ -96,10 +97,10 @@ from the main (upstream) repository:
     git branch -D my-fix-branch
     ```
 
-* Update your master with the latest upstream version:
+* Update your local `develop` with the latest upstream version:
 
     ```shell
-    git pull --ff upstream master
+     git pull --ff-only upstream develop
     ```
 
 ## <a name="rules"></a> Coding Rules
