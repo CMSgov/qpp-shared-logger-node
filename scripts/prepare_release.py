@@ -1,19 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/prepare_release.py
-
-Selects the current eligible draft GitHub release and opens (or reuses) a
-version-update PR into `develop`.
-
-Subcommands:
-  select    Pick the eligible draft release, decide whether an existing PR
-            can be reused, and print `KEY=value` lines for the caller.
-  open-pr   Open the preparation PR (branch must already be pushed) and apply
-            the `release-pr` label, retrying briefly if it doesn't stick.
-
-Requires:
-- GH_PAT env var (GitHub PAT or `gh auth token`, needs repo read/write access)
-Uses only the Python standard library (no pip dependencies).
-"""
+"""Select a pinned draft and open or reuse its release PR into master."""
 import json
 import os
 import re
@@ -23,44 +9,23 @@ import urllib.error
 import urllib.request
 
 import release_config
+from check_release_pr import check_only_version_files_changed
+from release_validation import ReleaseError, ReleaseRepository, draft_snapshot, verify_candidate, version_key
 
 _CONFIG = release_config.load()
 OWNER = _CONFIG.owner
 REPO = _CONFIG.repo
 API = "https://api.github.com"
 BASE_BRANCH = _CONFIG.base_branch
+MAIN_BRANCH = _CONFIG.main_branch
 RELEASE_PR_LABEL = _CONFIG.release_pr_label
 
 # Matches tags like "v1.2.3" only (no prerelease/build metadata suffix).
 STABLE_TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+)$")
-# Embedded in the PR body to record which develop commit it was prepared from.
-SOURCE_SHA_MARKER = re.compile(r"<!--\s*source-sha:\s*([0-9a-f]{40})\s*-->")
-
-
-def get_releases(token: str) -> list[dict]:
-    """Fetch all releases from the GitHub API."""
-    req = urllib.request.Request(
-        f"{API}/repos/{OWNER}/{REPO}/releases",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-    )
-    with urllib.request.urlopen(req) as resp:
-        return json.loads(resp.read())
-
-
-def get_branch_sha(branch: str, token: str) -> str:
-    """Resolve the current HEAD commit SHA of a branch."""
-    req = urllib.request.Request(
-        f"{API}/repos/{OWNER}/{REPO}/git/ref/heads/{branch}",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-    )
-    with urllib.request.urlopen(req) as resp:
-        return json.loads(resp.read())["object"]["sha"]
-
-
 def find_open_prep_pr(release_branch: str, token: str) -> dict | None:
-    """Find an open PR from release_branch into develop, if one exists."""
+    """Find an open PR from the candidate into master after a creation race."""
     req = urllib.request.Request(
-        f"{API}/repos/{OWNER}/{REPO}/pulls?state=open&base={BASE_BRANCH}&head={OWNER}:{release_branch}",
+        f"{API}/repos/{OWNER}/{REPO}/pulls?state=open&base={MAIN_BRANCH}&head={OWNER}:{release_branch}",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
     )
     with urllib.request.urlopen(req) as resp:
@@ -75,7 +40,7 @@ def select_eligible_draft(releases: list[dict]) -> dict:
         if r.get("draft")
         and not r.get("prerelease")
         and r.get("target_commitish") == BASE_BRANCH
-        and STABLE_TAG_RE.match(r.get("tag_name", ""))
+        and STABLE_TAG_RE.fullmatch(r.get("tag_name") or "")
     ]
 
     if not eligible:
@@ -100,39 +65,53 @@ def select_eligible_draft(releases: list[dict]) -> dict:
 
 def cmd_select() -> None:
     token = os.environ["GH_PAT"]
-    releases = get_releases(token)
+    repo = ReleaseRepository(token)
+    releases = repo.releases()
     draft = select_eligible_draft(releases)
-    version = STABLE_TAG_RE.match(draft["tag_name"]).group(1)
+    version = STABLE_TAG_RE.fullmatch(draft["tag_name"])[1]
     release_branch = f"release/v{version}"
-    develop_sha = get_branch_sha(BASE_BRANCH, token)
-
-    existing_pr = find_open_prep_pr(release_branch, token)
+    source, notes = draft_snapshot(draft)
+    master = repo.branch(MAIN_BRANCH)
+    develop = repo.branch(BASE_BRANCH)
+    previous_version, baseline, legacy = repo.ready(master, develop)
+    if version_key(version) <= version_key(previous_version):
+        raise ReleaseError(f"Draft v{version} must be newer than published v{previous_version}.")
+    if not repo.contains(master, source) or not repo.contains(source, develop):
+        raise ReleaseError("Draft snapshot must be on develop and contain master; regenerate the draft.")
+    active = list(repo.open_releases())
+    if len(active) > 1 or any(pr["head"]["ref"] != release_branch for pr in active):
+        raise ReleaseError("Another release PR is already active; resolve it before preparing this draft.")
+    existing_pr = active[0] if active else None
     if existing_pr:
-        match = SOURCE_SHA_MARKER.search(existing_pr.get("body") or "")
-        recorded_sha = match.group(1) if match else None
-        if recorded_sha == develop_sha:
-            if RELEASE_PR_LABEL not in {label["name"] for label in existing_pr.get("labels", [])}:
-                apply_label_with_retry(existing_pr["number"], token)
-            print("REUSE=1")
-            print(f"PR_URL={existing_pr['html_url']}")
-            print(f"VERSION={version}")
-            return
-        print(
-            f"ERROR: {existing_pr['html_url']} was prepared from {recorded_sha}, "
-            f"but '{BASE_BRANCH}' has since advanced to {develop_sha}. "
-            "Cancel the release, close the existing preparation PR, and restart "
-            "preparation from the updated draft.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+        verify_candidate(repo, existing_pr, draft, version, master, version_changes(token))
+        if RELEASE_PR_LABEL not in {label["name"] for label in existing_pr.get("labels", [])}:
+            apply_label_with_retry(existing_pr["number"], token)
+        print("REUSE=1")
+        print(f"PR_URL={existing_pr['html_url']}")
+        print(f"VERSION={version}")
+        return
+
+    try:
+        head = repo.branch(release_branch)
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        head = ""
+    if head:
+        payload = preparation_pr_payload(version, source, draft["html_url"], notes, draft["id"])
+        verify_candidate(repo, {"head": {"sha": head}, "body": payload["body"]}, draft, version, master, version_changes(token))
 
     with open("/tmp/draft_body.md", "w") as f:
-        f.write(draft.get("body") or "")
+        f.write(notes)
 
     print("REUSE=0")
     print(f"VERSION={version}")
     print(f"RELEASE_BRANCH={release_branch}")
-    print(f"DEVELOP_SHA={develop_sha}")
+    print(f"DEVELOP_SHA={source}")
+    print(f"MASTER_SHA={master}")
+    print(f"EXISTING_HEAD={head}")
+    print(f"DRAFT_ID={draft['id']}")
+    print(f"BOOTSTRAP_BASELINE={baseline if legacy else ''}")
     print(f"DRAFT_TAG={draft['tag_name']}")
     print(f"DRAFT_URL={draft['html_url']}")
 
@@ -181,32 +160,60 @@ def apply_label_with_retry(pr_number: int, token: str, retries: int = 5, delay_s
     sys.exit(1)
 
 
-def cmd_open_pr() -> None:
-    token = os.environ["GH_PAT"]
-    version = os.environ["VERSION"]
-    release_branch = os.environ["RELEASE_BRANCH"]
-    develop_sha = os.environ["DEVELOP_SHA"]
-    draft_tag = os.environ["DRAFT_TAG"]
-    draft_url = os.environ["DRAFT_URL"]
-
-    with open("/tmp/draft_body.md") as f:
-        included_changes = f.read().strip() or "_No changes recorded on the draft release._"
-
+def preparation_pr_payload(version, develop_sha, draft_url, included_changes, draft_id, comparison=""):
     body = (
         f"Automated version-update PR prepared from draft release "
-        f"[{draft_tag}]({draft_url}).\n\n"
+        f"[v{version}]({draft_url}).\n\n"
         f"**Version:** {version}\n"
-        f"**Source commit:** `{develop_sha}`\n\n"
+        f"**Source commit:** `{develop_sha}`\n\n" + comparison +
         f"### Included changes\n{included_changes}\n\n"
+        f"<!-- draft-id: {draft_id} -->\n"
         f"<!-- source-sha: {develop_sha} -->\n"
     )
+    return {"title": f"Prepare release v{version}", "head": f"release/v{version}", "base": MAIN_BRANCH, "body": body}
+
+
+def version_changes(token):
+    return lambda base, head, version: check_only_version_files_changed(base, head, token, version)
+
+
+def cmd_open_pr() -> None:
+    token = os.environ["GH_PAT"]
+    repo = ReleaseRepository(token)
+    with repo.draft_lock(os.environ["DEVELOP_SHA"]):
+        open_preparation_pr(repo, token)
+
+
+def open_preparation_pr(repo, token):
+    version = os.environ["VERSION"]
+    release_branch = os.environ["RELEASE_BRANCH"]
+    draft = repo.release(version)
+    master = repo.branch(MAIN_BRANCH)
+    if not draft.get("draft") or master != os.environ["MASTER_SHA"]:
+        raise ReleaseError("Draft or master changed after selection; rerun preparation.")
+    with open("/tmp/draft_body.md") as f:
+        notes = f.read()
+    head = repo.branch(release_branch)
+    if head != os.environ["PREPARED_HEAD"]:
+        raise ReleaseError("The remote release branch changed after preparation.")
+    baseline = os.environ["BOOTSTRAP_BASELINE"]
+    comparison = f"[Full diff from the last npm release](https://github.com/{_CONFIG.full_name}/compare/{baseline}...{head})\n\n" if baseline else ""
+    payload = preparation_pr_payload(version, os.environ["DEVELOP_SHA"], draft["html_url"], notes, os.environ["DRAFT_ID"], comparison)
+    verify_candidate(repo, {"head": {"sha": head}, "body": payload["body"]}, draft, version, master, version_changes(token))
+    if any(active["head"]["ref"] != release_branch for active in repo.open_releases()):
+        raise ReleaseError("Another release PR became active during preparation.")
 
     status, data = _api_request(
         f"/repos/{OWNER}/{REPO}/pulls",
         token,
         method="POST",
-        body={"title": f"Prepare release v{version}", "head": release_branch, "base": BASE_BRANCH, "body": body},
+        body=payload,
     )
+    if status == 422:
+        existing = find_open_prep_pr(release_branch, token)
+        if existing and repo.same_repo(existing) and existing["head"]["sha"] == head:
+            verify_candidate(repo, existing, draft, version, master, version_changes(token))
+            status, data = 201, existing
     if status != 201 or not data.get("html_url"):
         print(f"ERROR: failed to open preparation PR (HTTP {status}): {data}", file=sys.stderr)
         sys.exit(1)
@@ -222,7 +229,11 @@ def main() -> None:
     if len(sys.argv) != 2 or sys.argv[1] not in ("select", "open-pr"):
         print("Usage: prepare_release.py {select|open-pr}", file=sys.stderr)
         sys.exit(2)
-    cmd_select() if sys.argv[1] == "select" else cmd_open_pr()
+    try:
+        cmd_select() if sys.argv[1] == "select" else cmd_open_pr()
+    except (ReleaseError, urllib.error.URLError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

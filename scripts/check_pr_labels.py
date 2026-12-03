@@ -13,6 +13,7 @@ import time
 import urllib.request
 
 import release_config
+from release_validation import ReleaseError, ReleaseRepository, release_pr_kind
 
 _CONFIG = release_config.load()
 OWNER = _CONFIG.owner
@@ -79,8 +80,14 @@ def main() -> None:
         print(f"PR labels (attempt {attempt}/{LABEL_CHECK_RETRIES}): {sorted(label_set)}")
 
         if label_set & BYPASS_LABELS:
-            print(f"Label check bypassed: PR has a bypass label ({RELEASE_PR_LABEL}).")
-            sys.exit(0)
+            repo = ReleaseRepository(token)
+            try:
+                if release_pr_kind(repo, repo.get(f"pulls/{pr_number}")):
+                    print(f"Label check bypassed for the release or backfill PR ({RELEASE_PR_LABEL}).")
+                    sys.exit(0)
+            except ReleaseError as error:
+                print(f"ERROR: {error}", file=sys.stderr)
+                sys.exit(1)
 
         if (label_set & NOTES_LABELS) and (label_set & VERSION_LABELS):
             break

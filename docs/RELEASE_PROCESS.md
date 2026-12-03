@@ -1,79 +1,52 @@
 # Release Process Runbook
 
-This runbook covers stable and beta releases of `@cmsgov/qpp-shared-logger-node`.
-`develop` is the integration branch. `master` is updated through reviewed promotion PRs.
-**Merging the preparation PR authorizes npm publication.** Approval alone does not publish.
+`develop` is the integration branch. A stable release is reviewed as `release/vX.Y.Z` → `master`, then backfilled with a separate `master` → `develop` PR after publication. **Merging the release PR authorizes a public npm publish.** CodeBuild opens PRs; maintainers merge them.
 
 ## CodeBuild projects
 
-| Project | Buildspec | Trigger | Secrets |
-|---|---|---|---|
-| `qpp-shared-logger-node-draft-release` | `buildspec/buildspec-draft-release.yml` | `PUSH`, `HEAD_REF`: `^refs/heads/develop$` | `GH_PAT` |
-| `qpp-shared-logger-node-prepare-release` | `buildspec/buildspec-prepare-release.yml` | Manual | `GH_PAT` |
-| Existing PR build | `buildspec/qpp_shared_logger_pr_build.yaml` | PR creation and updates, including promotion PRs into `master` | `REPO_PAT` (same secret as `GH_PAT`) |
-| `qpp-shared-logger-node-publish` | `buildspec/buildspec-publish.yml` | `PULL_REQUEST_MERGED`, `BASE_REF`: `^refs/heads/develop$`, `HEAD_REF`: `^refs/heads/release/v\d+\.\d+\.\d+$`; manual retry with `PR_NUMBER` | `GH_PAT`, `NPM_TOKEN` |
-| `qpp-shared-logger-node-publish-beta` | `buildspec/buildspec-publish-beta.yml` | Manual with `BETA_VERSION` | `NPM_TOKEN` |
+| Project | Buildspec | Trigger |
+|---|---|---|
+| `qpp-shared-logger-node-draft-release` | `buildspec/buildspec-draft-release.yml` | `PUSH`, `HEAD_REF`: `^refs/heads/develop$`; manual refresh also supported |
+| `qpp-shared-logger-node-prepare-release` | `buildspec/buildspec-prepare-release.yml` | Manual, no overrides |
+| Existing PR build | `buildspec/buildspec-type-coverage.yml` | PR creation and updates into `develop` and `master` |
+| `qpp-shared-logger-node-publish` | `buildspec/buildspec-publish.yml` | `PULL_REQUEST_MERGED`, `BASE_REF`: `^refs/heads/master$`, `HEAD_REF`: `^refs/heads/release/v[0-9]+[.][0-9]+[.][0-9]+$`; manual retry with `PR_NUMBER` |
+| `qpp-shared-logger-node-publish-beta` | `buildspec/buildspec-publish-beta.yml` | Manual with `BETA_VERSION` |
 
-`GH_PAT` is the GitHub automation token in Secrets Manager at
-`arn:aws:secretsmanager:us-east-1:863249929524:secret:qpp/qppa/github/token/automation-bhLO2e:GITHUB_TOKEN`.
-`NPM_TOKEN` is read from SSM `/qpp-shared-logger-node/npm-token` and written to the build user's `~/.npmrc`.
-Set `SLACK_WEBHOOK_URL` on the publish projects to send success notifications to `p-qppsf-api` as `releaseNotify`.
+Draft, prepare, and publish read `GH_PAT` from Secrets Manager; the PR job passes the same credential as `REPO_PAT`. The publish jobs use the existing shared SSM parameter `/qpp-data-types/npm-token`; verify it has permission to publish `@cmsgov/qpp-shared-logger-node` before enabling publication. The build writes the token to the build user's `~/.npmrc`. `SLACK_WEBHOOK_URL` enables publish notifications to `p-qppsf-api` as `releaseNotify`.
 
-## PR labels
+## Review labels
 
-Feature and dependency PRs target `develop`. Apply one label from each group:
+Ordinary PRs target `develop`. Apply one release notes label (`notes:feature`, `notes:enhancement`, `notes:bug-fix`, `notes:chore`, or `notes:dependencies`) and one version label (`version:patch`, `version:minor`, or `version:major`). Dependabot version updates receive `notes:dependencies` and `version:patch` automatically; label security-update PRs manually if needed.
 
-- Release notes: `notes:feature`, `notes:enhancement`, `notes:bug-fix`, `notes:chore`, or `notes:dependencies`.
-- Version bump: `version:patch`, `version:minor`, or `version:major`.
+CodeBuild applies `release-pr` to release and backfill PRs. These PRs have release-specific validation and run the ordinary build and quality checks. An unrelated PR cannot use this label to bypass the notes/version requirements.
 
-Dependabot version-update PRs get `notes:dependencies` and `version:patch` automatically. GitHub does not apply the config's branch-specific labels to security-update PRs, so a maintainer must label those before the check can pass.
+## Stable release
 
-The pipeline labels preparation and promotion PRs `release-pr`, which bypasses the notes and version label check.
-Preparation PRs still have to pass the release-specific check. Promotion PRs into `master` skip that check.
+1. **Draft.** The draft job pins a `develop` commit and builds notes from changes in that snapshot that are not in the last published npm commit. It keeps an active release PR's draft intact and waits through publication and backfill. A `develop` push that only backfills a release does not create an empty draft. The draft's target is `develop` because that is the source of the changes.
+2. **Prepare.** Confirm the draft and run prepare-release without overrides. It cuts `release/vX.Y.Z` from the pinned commit, changes only the three root manifest version fields, and opens a release PR into `master`. Review the PR diff, version and release notes. The required CodeBuild PR check must show release validation succeeded. A later `develop` push does not update the candidate.
+3. **Merge and publish.** A maintainer uses **Create a merge commit**. CodeBuild verifies the merge parents, candidate tree, and version, and publishes from that exact merge SHA. It verifies npm metadata, tags the merge SHA and finalizes the original GitHub release. Compare the npm version's `gitHead` with `git rev-parse vX.Y.Z^{commit}` and the release PR's merge SHA to confirm what shipped.
+4. **Backfill.** The publish job opens or reuses a labeled `master` → `develop` PR for the published SHA. A maintainer reviews it and uses **Create a merge commit**. This brings the published version and its ancestry into `develop` without discarding newer work. The next prepare run blocks until the published `master` commit is an ancestor of `develop`.
 
-## Starting and reviewing a stable release
-
-1. Confirm exactly one eligible GitHub draft exists: a draft targeting `develop` with a stable `vX.Y.Z` tag. The draft job updates it on pushes to `develop` and preserves it while its preparation PR is active or awaiting publication.
-2. Manually start `qpp-shared-logger-node-prepare-release` with no overrides. It creates `release/vX.Y.Z`, bumps `package.json` and `package-lock.json`, and opens a PR into `develop` with the `release-pr` label. If the source commit is unchanged, it reuses the open preparation PR.
-3. Review the version, included changes, release notes, and required checks. The release-specific PR check verifies that the single preparation commit changes only the three root version fields, that the draft and notes match, and that `develop` has not advanced.
-4. Merge the preparation PR. CodeBuild verifies it is a merged, same-repository release PR with the correct branch, label, and matching release notes. Before installing dependencies or publishing, it checks that the exact merge commit contains only the version bump.
-5. After checking npm registry state, the job publishes with `--access public`, tags `vX.Y.Z` at the merge commit, publishes the GitHub draft, and opens a labeled promotion PR from the same commit into `master`.
-6. Review and merge the promotion PR after its required checks pass.
-
-The npm package, git tag, and GitHub release correspond to the same verified merge commit. No job pushes directly to `develop` or `master`.
-
-## Recovering from failures
+## Recovery
 
 | Symptom | Recovery |
 |---|---|
-| Missing or ambiguous draft | Resolve the drafts in GitHub and rerun the prepare job. |
-| `develop` advanced during review | Close the stale preparation PR without merging it, rerun the draft job to pick up the newer changes, then rerun the prepare job and have the new PR reviewed. |
-| Publish job fails at `verify` | Investigate why verification failed. Fix the issue (for example, a missing label) and rerun with `PR_NUMBER=<n>`. |
-| npm version already exists | A rerun can resume if npm's `gitHead` is the verified merge commit and the Git tag is either absent or points to that same commit. If the commits do not match or npm metadata is missing, investigate before taking further action. |
-| Uncertain npm registry response | Rerun with the same `PR_NUMBER` once the registry issue clears. |
-| Publish build phase fails | The success marker prevents tagging, GitHub release publication, and promotion. Fix the failure and rerun with the same `PR_NUMBER`. If npm already accepted the package, follow the existing-version guidance above. |
-| GitHub release published but promotion failed | Rerun with the same `PR_NUMBER`. If the Git tag and npm version both match the merge commit, the job skips publication and resumes promotion. |
-| Promotion PR has conflicts or failing checks | Investigate and resolve them on the promotion PR branch. Keep the published tag at the verified merge commit. |
+| Draft missing, stale, or ambiguous | Inspect open release PRs first. With no active release, rerun draft-release and inspect the resulting pinned source. If canceling a release, close its PR without merging and coordinate cleanup of any abandoned release branch before preparing again. |
+| Branch pushed but PR creation failed | Rerun prepare. It can reuse the branch only when its immutable contents match the current pinned draft. Inspect any mismatch before replacing or deleting a branch. |
+| Draft lock is busy | Wait for draft and prepare builds to finish, then rerun the blocked job. Both jobs use the GitHub ref `automation/stable-release-draft-lock` to serialize draft replacement and release PR creation. If a canceled build leaves the ref behind, confirm both jobs are stopped and have a maintainer remove only that stale automation ref. |
+| `master` advances before the release PR merges | Stop and reconcile `master` with the published baseline. If a new draft and cut are required, close the stale release PR without merging and review the new one. |
+| `master` merged but npm publish or finalization failed | `master` may be ahead of npm. Retry the publish job with the original `PR_NUMBER`. If the version exists on npm, the job resumes only when `gitHead` is the verified merge SHA and the Git tag is absent or points to that SHA. Investigate uncertain registry responses, missing metadata, and mismatching tags before proceeding. |
+| Release finalized but backfill creation or labeling failed | Retry the same `PR_NUMBER`; it skips npm republishing and resumes backfill. If `develop` already contains the commit, the job reports backfill complete. |
+| Backfill conflicts or was squash-merged | Keep the published `master` ref and tag intact. Coordinate a reviewed integration into `develop` that preserves the published commit as an ancestor (for conflicts, integrate and resolve on a temporary branch, then merge through a reviewed PR). Verify ancestry before the next release. |
 
-## Publishing a beta
+## Beta
 
-Manually start `qpp-shared-logger-node-publish-beta` with `BETA_VERSION` set to a prerelease version such as `2.2.14-beta.0`. The job checks out `origin/develop`, rejects an invalid or already published version, and publishes to public npm under the `beta` dist-tag. The version changes only in the build workspace; the job never creates a commit or pushes anything.
+Start the beta project manually with a prerelease version such as `2.2.14-beta.0`. It builds from `develop`, publishes under the `beta` dist-tag, and does not commit or push.
 
-```bash
-npm install @cmsgov/qpp-shared-logger-node@beta
-```
+## Cutover to master-targeted releases
 
-## Prerequisites and cutover
-
-1. Land `cicd-buildspec` together with the stacked release-pipeline PR.
-2. Create `develop` from `master` and make it the default branch. Configure rulesets on both branches to require PRs and the PR-build status check.
-3. Create all nine labels listed under [PR labels](#pr-labels).
-4. Store an npm automation token with publish rights to `@cmsgov/qpp-shared-logger-node` in SSM `/qpp-shared-logger-node/npm-token`.
-5. Confirm the `GH_PAT` service account has write access to `CMSgov/qpp-shared-logger-node`.
-6. Create the four release CodeBuild projects using the buildspecs and triggers above. Grant each project IAM access to the secrets it uses.
-7. Disable both legacy workflows before the first CodeBuild release. Otherwise release branch pushes and draft publication retrigger the old jobs:
-
-   ```bash
-   gh workflow disable draft-release.yml -R CMSgov/qpp-shared-logger-node
-   gh workflow disable publish-artifacts.yml -R CMSgov/qpp-shared-logger-node
-   ```
+1. Coordinate a release window. Keep the legacy publish workflows and old CodeBuild publish webhook disabled. Pause the old draft webhook and drain in-flight jobs before refreshing the draft with revised tooling. Treat [#107](https://github.com/CMSgov/qpp-shared-logger-node/pull/107) as a legacy smoke-test PR: close it without merging when authorized. If the refreshed draft still uses `v2.2.14`, verify and obtain authorization to remove the obsolete `release/v2.2.14` branch before preparing that version; the old commit does not match the new pinned snapshot. Do not retarget the old PR.
+2. Land the revised tooling on `develop`, refresh the draft with the revised draft job, and confirm the actual CodeBuild source revision and buildspec for every project. The PR buildspec on `develop` is `buildspec/buildspec-type-coverage.yml`; confirm that the console uses it. Manual publish retries must use a revision containing the revised publish tooling.
+3. Protect `master` and `develop` with reviewed PRs and the CodeBuild status check. Restrict release changes to `master`; use an ancestry-preserving merge commit for releases and backfills. Verify the branch rules allow a backfill from a `master` that lacks newer develop work (a strict up-to-date rule on `develop` can block it). Allow the automation account to create and remove the reserved draft lock ref. Ensure the automation author has an appropriate CodeBuild comment-approval role and confirm the required CodeBuild check appears for both PR types. Limit each stable release project to one concurrent build; wait for the in-flight build before retrying.
+4. First release only: npm `2.2.13` recorded commit `4baac12a9e1c762c7749666fc21d4279b942db40`; the GitHub `v2.2.13` tag points to `cde240b452a60aeaf27425cf729e4357b7eeecac`, and the approved legacy `master` baseline is `7db6c4416a2e3c67d8945f5ff9ae190ed0e180a3`. Recheck those values. The first release PR must include and reviewers must inspect the full npm-commit-to-candidate comparison, because the PR's `master` diff omits changes already on `master` but not in npm. Keep the existing refs intact. An unexpected baseline requires reconciliation before cutover. After the first release and its recovery window, remove the legacy exception from `scripts/release_validation.py`.
+5. Before enabling the new publish webhook, smoke-test preparation and the actual required PR check with publishing disabled. Re-enable the revised `develop`-push draft webhook. Enable only the `master`-targeted merged-release publish filter above and confirm the old `develop` publish filter is gone. Merge a release PR only with separate authorization to publish. Verify npm `latest` and `gitHead`, tag, GitHub release, exactly one backfill PR, and the next-release gate. After the backfill merge, verify the published SHA is in `develop` and confirm the next draft keeps unshipped changes and excludes backfill.

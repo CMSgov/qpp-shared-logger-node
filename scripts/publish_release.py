@@ -1,44 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/publish_release.py
-
-GitHub-API logic for the publish job (Job 2): verifies a merged release
-preparation PR before anything is checked out/published, and finalizes the
-release (tag + draft publish + promotion PR) after npm publication succeeds.
-
-Subcommands:
-  verify           Verify the merged preparation PR is real, targets develop,
-                    is actually merged, isn't a fork, contains only a version
-                    bump, and is tied to a release with matching contents. Print
-                    `KEY=value` lines (VERSION, MERGE_SHA, RELEASE_ID,
-                    RELEASE_TAG, RELEASE_ALREADY_PUBLISHED). Fails closed (exit 1) on any
-                    ambiguity -- ambiguous input must never be treated as "ok
-                    to publish".
-  check-npm-state   Check that the existing npm version's gitHead matches the
-                    verified merge commit and that no conflicting tag exists.
-  finalize-release  Create the vX.Y.Z tag at the exact merge commit and mark
-                    the preserved draft release as published. Does not touch
-                    npm -- caller must only invoke this after npm publish
-                    has already succeeded.
-  open-promotion-pr Open (or reuse) the promotion PR release/vX.Y.Z -> master,
-                    pinned to the merge commit, with the release-pr label.
-                    Caller must have already pushed the branch.
-
-Security notes (see repo review history):
-- All identity checks use GitHub's own authoritative PR/release fields
-  (merged, merge_commit_sha, base/head repo full_name) -- never PR body text
-  or the branch name alone.
-- Every ambiguous case fails closed (exit 1), not a silent skip -- this
-  script is never invoked for "maybe not a release PR" scenarios the way
-  check_release_pr.py is; by the time this runs, the trigger has already
-  claimed this is a merged release PR, so verification failure is always a
-  hard stop.
-- Draft release lookup uses the /releases list (not /releases/tags/{tag}),
-  because that endpoint does not return draft releases.
-
-Requires:
-- GH_PAT env var (GitHub PAT with contents:write, pull-requests:write)
-Uses only the Python standard library (no pip dependencies).
-"""
+"""Verify a master release merge, finalize it after npm, and backfill develop."""
 import json
 import os
 import re
@@ -49,6 +10,10 @@ import urllib.request
 
 from check_release_pr import check_only_version_files_changed
 import release_config
+from release_validation import (
+    ReleaseError, ReleaseRepository, SHA, STABLE_BRANCH, checked_draft_source,
+    merge_errors, verify_backfill, verify_candidate, version_key,
+)
 
 _CONFIG = release_config.load()
 OWNER = _CONFIG.owner
@@ -58,10 +23,6 @@ API = "https://api.github.com"
 BASE_BRANCH = _CONFIG.base_branch
 MAIN_BRANCH = _CONFIG.main_branch
 RELEASE_PR_LABEL = _CONFIG.release_pr_label
-
-RELEASE_BRANCH_RE = re.compile(r"^release/v(\d+\.\d+\.\d+)$")
-INCLUDED_CHANGES_RE = re.compile(r"### Included changes\n(.*?)(?:\n<!--|\Z)", re.DOTALL)
-
 
 def _request(path: str, token: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict]:
     url = path if path.startswith("http") else f"{API}{path}"
@@ -97,20 +58,16 @@ def get_pr(pr_number: str, token: str) -> dict:
 
 
 def get_releases(token: str) -> list[dict]:
-    status, data = _request(f"/repos/{OWNER}/{REPO}/releases", token)
-    if status != 200:
-        print(f"ERROR: could not list releases (HTTP {status}): {data}", file=sys.stderr)
-        sys.exit(1)
-    return data
+    return ReleaseRepository(token).releases()
 
 
 def get_release_by_tag(tag: str, token: str) -> dict | None:
     """List releases and match tag_name manually -- GitHub's "get release by
     tag name" endpoint does not return draft releases."""
-    for release in get_releases(token):
-        if release.get("tag_name") == tag:
-            return release
-    return None
+    matches = [release for release in get_releases(token) if release.get("tag_name") == tag]
+    if len(matches) > 1:
+        raise ReleaseError(f"Multiple GitHub releases match {tag}.")
+    return matches[0] if matches else None
 
 
 def verify_merged_pr(pr: dict, pr_number: str, token: str) -> tuple[list[str], str | None, dict | None]:
@@ -127,8 +84,8 @@ def verify_merged_pr(pr: dict, pr_number: str, token: str) -> tuple[list[str], s
         errors.append(f"PR #{pr_number} is not merged (merged={pr.get('merged')}).")
 
     base_ref = pr.get("base", {}).get("ref", "")
-    if base_ref != BASE_BRANCH:
-        errors.append(f"PR #{pr_number} targets '{base_ref}', expected '{BASE_BRANCH}'.")
+    if base_ref != MAIN_BRANCH:
+        errors.append(f"PR #{pr_number} targets '{base_ref}', expected '{MAIN_BRANCH}'.")
 
     base_repo = pr.get("base", {}).get("repo", {}).get("full_name", "")
     head_repo = pr.get("head", {}).get("repo", {}).get("full_name", "")
@@ -139,14 +96,14 @@ def verify_merged_pr(pr: dict, pr_number: str, token: str) -> tuple[list[str], s
         )
 
     head_ref = pr.get("head", {}).get("ref", "")
-    match = RELEASE_BRANCH_RE.match(head_ref)
+    match = STABLE_BRANCH.fullmatch(head_ref)
     if not match:
         errors.append(f"PR #{pr_number} head branch '{head_ref}' does not match 'release/vX.Y.Z'.")
         return errors, None, None
     version = match.group(1)
 
     merge_commit_sha = pr.get("merge_commit_sha")
-    if not merge_commit_sha:
+    if not SHA.fullmatch(merge_commit_sha or ""):
         errors.append(f"PR #{pr_number} has no recorded merge_commit_sha.")
 
     label_names = {label.get("name") for label in pr.get("labels", [])}
@@ -165,17 +122,10 @@ def verify_merged_pr(pr: dict, pr_number: str, token: str) -> tuple[list[str], s
         status, data = _request(f"/repos/{OWNER}/{REPO}/git/refs/tags/{tag}", token)
         if status != 200 or data.get("object", {}).get("sha") != merge_commit_sha:
             errors.append(f"Release '{tag}' is already published without a tag at the verified merge commit.")
-    if release.get("target_commitish") != BASE_BRANCH:
-        errors.append(f"Release '{tag}' targets '{release.get('target_commitish')}', expected '{BASE_BRANCH}'.")
-
-    pr_changes_match = INCLUDED_CHANGES_RE.search(pr.get("body") or "")
-    if not pr_changes_match:
-        errors.append("PR description is missing an 'Included changes' section; cannot verify reviewed contents.")
-    else:
-        pr_changes = pr_changes_match.group(1).strip()
-        draft_changes = (release.get("body") or "").strip()
-        if pr_changes != draft_changes:
-            errors.append("PR's 'Included changes' section does not match the draft release's notes.")
+    try:
+        checked_draft_source(pr, release, BASE_BRANCH)
+    except ReleaseError as error:
+        errors.append(str(error))
 
     return errors, version, release
 
@@ -183,17 +133,28 @@ def verify_merged_pr(pr: dict, pr_number: str, token: str) -> tuple[list[str], s
 def cmd_verify() -> None:
     token = os.environ["GH_PAT"]
     pr_number = os.environ["PR_NUMBER"]
+    if not re.fullmatch(r"[1-9][0-9]*", pr_number):
+        raise ReleaseError("PR_NUMBER must be a GitHub pull request number.")
 
     pr = get_pr(pr_number, token)
     errors, version, release = verify_merged_pr(pr, pr_number, token)
     if not errors:
         merge_sha = pr["merge_commit_sha"]
-        status, commit = _request(f"/repos/{OWNER}/{REPO}/git/commits/{merge_sha}", token)
-        parents = commit.get("parents", []) if status == 200 else []
-        if pr.get("commits") != 1 or not parents:
-            errors.append("Cannot verify the single release preparation commit against its merge base.")
-        else:
-            errors += check_only_version_files_changed(parents[0]["sha"], merge_sha, token, version)
+        repo = ReleaseRepository(token)
+        try:
+            if not repo.contains(merge_sha, repo.branch(MAIN_BRANCH)):
+                raise ReleaseError("The verified merge is not in master history.")
+            merge = repo.commit(merge_sha)
+            parents = merge["parents"]
+            if len(parents) != 2 or parents[1]["sha"] != pr["head"]["sha"]:
+                raise ReleaseError("Release must be merged with a GitHub merge commit (master and PR head parents).")
+            # GitHub's PR base SHA can predate the actual first parent of the merge.
+            base = parents[0]["sha"]
+            candidate = verify_candidate(repo, pr, release, version, base,
+                                         lambda source, head, v: check_only_version_files_changed(source, head, token, v))
+            errors.extend(merge_errors(base, pr["head"]["sha"], candidate, merge))
+        except ReleaseError as error:
+            errors.append(str(error))
 
     if errors:
         print(f"ERROR: PR #{pr_number} failed publication verification:", file=sys.stderr)
@@ -204,6 +165,7 @@ def cmd_verify() -> None:
     print(f"Verified merged preparation PR #{pr_number} for version {version}.", file=sys.stderr)
     print(f"VERSION={version}")
     print(f"MERGE_SHA={pr['merge_commit_sha']}")
+    print(f"BASE_SHA={base}")
     print(f"RELEASE_ID={release['id']}")
     print(f"RELEASE_TAG=v{version}")
     print(f"RELEASE_ALREADY_PUBLISHED={0 if release.get('draft') else 1}")
@@ -261,7 +223,36 @@ def cmd_check_npm_state() -> None:
     token = os.environ["GH_PAT"]
     tag = os.environ["RELEASE_TAG"]
     merge_sha = os.environ["MERGE_SHA"]
-    print(check_npm_publish_state(tag, merge_sha, token, os.environ["NPM_GIT_HEAD"]))
+    metadata = ReleaseRepository(token).npm_version(os.environ["VERSION"])
+    if metadata is None:
+        print("publish")
+    elif check_npm_publish_state(tag, merge_sha, token, metadata.get("gitHead")) == "resume":
+        print("resume")
+    else:
+        raise ReleaseError(f"Existing npm version {tag} or its Git tag does not match {merge_sha}.")
+
+
+def cmd_verify_npm_publish() -> None:
+    repo = ReleaseRepository(os.environ["GH_PAT"])
+    version = os.environ["VERSION"]
+    merge_sha = os.environ["MERGE_SHA"]
+    if repo.branch(MAIN_BRANCH) != merge_sha:
+        raise ReleaseError("Master advanced after this merge; refusing a first npm publication.")
+    previous, _, _ = repo.ready(os.environ["BASE_SHA"], repo.branch(BASE_BRANCH))
+    if version_key(version) <= version_key(previous):
+        raise ReleaseError("A stable publish must advance npm latest.")
+    release = repo.release(version)
+    pr = get_pr(os.environ["PR_NUMBER"], repo.token)
+    if not release.get("draft") or str(release["id"]) != os.environ["RELEASE_ID"] or pr.get("merge_commit_sha") != merge_sha:
+        raise ReleaseError("The draft or release PR changed since verification; refusing to publish.")
+    checked_draft_source(pr, release, BASE_BRANCH)
+    try:
+        tag_sha = repo.tag(version)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return
+        raise
+    raise ReleaseError(f"Tag v{version} already exists at {tag_sha}, but npm lacks this version.")
 
 
 def cmd_finalize_release() -> None:
@@ -271,8 +262,21 @@ def cmd_finalize_release() -> None:
     release_id = os.environ["RELEASE_ID"]
     tag = os.environ["RELEASE_TAG"]
 
+    repo = ReleaseRepository(token)
+    latest = repo.npm()
+    if latest.get("version") != version or latest.get("gitHead") != merge_sha:
+        raise ReleaseError(f"npm latest has not confirmed v{version} at {merge_sha}; retry this PR.")
+    release = repo.release(version)
+    if str(release["id"]) != release_id:
+        raise ReleaseError("The GitHub draft changed since verification; cannot finalize.")
+    pr = get_pr(os.environ["PR_NUMBER"], token)
+    if pr.get("merge_commit_sha") != merge_sha:
+        raise ReleaseError("The PR merge SHA differs from the npm commit; cannot finalize.")
+    checked_draft_source(pr, release, BASE_BRANCH)
+
     create_tag_ref(tag, merge_sha, token)
-    publish_draft_release(release_id, token)
+    if release.get("draft"):
+        publish_draft_release(release_id, token)
     print(f"Finalized release v{version} at {merge_sha}.")
 
 
@@ -294,69 +298,74 @@ def apply_label_with_retry(pr_number: int, token: str, retries: int = 5, delay_s
     sys.exit(1)
 
 
-def find_open_promotion_pr(release_branch: str, token: str) -> dict | None:
+def find_open_backfill_pr(token: str) -> dict | None:
     status, data = _request(
-        f"/repos/{OWNER}/{REPO}/pulls?state=open&base={MAIN_BRANCH}&head={OWNER}:{release_branch}",
+        f"/repos/{OWNER}/{REPO}/pulls?state=open&base={BASE_BRANCH}&head={OWNER}:{MAIN_BRANCH}",
         token,
     )
     if status != 200:
-        print(f"ERROR: could not list promotion PRs (HTTP {status}): {data}", file=sys.stderr)
+        print(f"ERROR: could not list backfill PRs (HTTP {status}): {data}", file=sys.stderr)
         sys.exit(1)
     return data[0] if data else None
 
 
-def cmd_open_promotion_pr() -> None:
+def cmd_open_backfill_pr() -> None:
     token = os.environ["GH_PAT"]
     version = os.environ["VERSION"]
     merge_sha = os.environ["MERGE_SHA"]
-    release_branch = f"release/v{version}"
-
-    existing = find_open_promotion_pr(release_branch, token)
-    if existing:
-        if RELEASE_PR_LABEL not in {label["name"] for label in existing.get("labels", [])}:
-            apply_label_with_retry(existing["number"], token)
-        print(f"Reusing existing promotion PR: {existing['html_url']}")
-        with open("/tmp/promotion_pr_url", "w") as f:
-            f.write(existing["html_url"])
+    repo = ReleaseRepository(token)
+    release = repo.release(version)
+    if release.get("draft") or repo.tag(version) != merge_sha or repo.npm(version).get("gitHead") != merge_sha:
+        raise ReleaseError("Backfill requires the finalized GitHub release and matching npm commit.")
+    if repo.contains(merge_sha, repo.branch(BASE_BRANCH)):
+        with open("/tmp/backfill_pr_url", "w") as f:
+            f.write("already complete")
+        print("Published commit is already in develop; no backfill required.")
         return
-
-    status, data = _request(
-        f"/repos/{OWNER}/{REPO}/pulls",
-        token,
-        method="POST",
-        body={
-            "title": f"Release v{version}",
-            "head": release_branch,
-            "base": MAIN_BRANCH,
-            "body": (
-                f"Automated promotion PR for v{version}, pinned to the published "
-                f"commit `{merge_sha}`. Please review and merge once required checks pass."
-            ),
-        },
-    )
-    if status != 201 or not data.get("html_url"):
-        print(f"ERROR: failed to open promotion PR (HTTP {status}): {data}", file=sys.stderr)
-        sys.exit(1)
-
-    print(f"Opened promotion PR: {data['html_url']}")
-    with open("/tmp/promotion_pr_url", "w") as f:
-        f.write(data["html_url"])
-
-    apply_label_with_retry(data["number"], token)
+    verify_backfill(repo, merge_sha)
+    pr = find_open_backfill_pr(token)
+    if not pr:
+        status, pr = _request(
+            f"/repos/{OWNER}/{REPO}/pulls", token, method="POST",
+            body={
+                "title": f"Backfill release v{version} into {BASE_BRANCH}",
+                "head": MAIN_BRANCH,
+                "base": BASE_BRANCH,
+                "body": (f"Sync the published v{version} commit `{merge_sha}` into {BASE_BRANCH}.\n\n"
+                         f"Release PR: https://github.com/{REPO_FULL_NAME}/pull/{os.environ['PR_NUMBER']}\n\n"
+                         "Use a merge commit to preserve ancestry."),
+            },
+        )
+        if status == 422:
+            pr = find_open_backfill_pr(token)
+        elif status != 201:
+            raise ReleaseError(f"Failed to open backfill PR (HTTP {status}): {pr}")
+    if not pr or not repo.same_repo(pr) or pr["head"]["sha"] != merge_sha or repo.branch(MAIN_BRANCH) != merge_sha:
+        raise ReleaseError("Backfill PR head does not match the published master commit.")
+    if RELEASE_PR_LABEL not in {label["name"] for label in pr.get("labels", [])}:
+        apply_label_with_retry(pr["number"], token)
+    print(f"Backfill PR: {pr['html_url']}")
+    with open("/tmp/backfill_pr_url", "w") as f:
+        f.write(pr["html_url"])
 
 
 def main() -> None:
     commands = {
         "verify": cmd_verify,
         "check-npm-state": cmd_check_npm_state,
+        "verify-npm-publish": cmd_verify_npm_publish,
         "finalize-release": cmd_finalize_release,
-        "open-promotion-pr": cmd_open_promotion_pr,
+        "open-backfill-pr": cmd_open_backfill_pr,
     }
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
-        print("Usage: publish_release.py {verify|check-npm-state|finalize-release|open-promotion-pr}", file=sys.stderr)
+        print(f"Usage: publish_release.py {{{'|'.join(commands)}}}", file=sys.stderr)
         sys.exit(2)
 
-    commands[sys.argv[1]]()
+    try:
+        commands[sys.argv[1]]()
+    except (ReleaseError, urllib.error.URLError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
