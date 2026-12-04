@@ -1,7 +1,7 @@
 version: 0.2
 
 # Manually started logger release preparation job. Selects the current eligible draft
-# GitHub release and opens a version-update PR into `develop`. Does not
+# GitHub release and opens a release PR into `master`. Does not
 # publish to npm, create a tag, or merge the PR -- see buildspec-publish.yml
 # for the publish job, which runs automatically once this PR is merged.
 
@@ -42,13 +42,15 @@ phases:
       - |
         set -e
         set -a && . /tmp/prepare_release.env && set +a
+        TOOLING_DIR=$(mktemp -d)
+        cp scripts/*.py "$TOOLING_DIR/"
 
         if [ "$REUSE" = "1" ]; then
           echo "Preparation source is unchanged; reusing existing PR: $PR_URL"
           touch /tmp/reused
-        else
+        elif [ -z "$EXISTING_HEAD" ]; then
           echo "Preparing release $RELEASE_BRANCH from develop@$DEVELOP_SHA..."
-          git fetch origin develop
+          git fetch origin "$DEVELOP_SHA"
           git checkout -B "$RELEASE_BRANCH" "$DEVELOP_SHA"
 
           echo "Updating version in package.json and package-lock.json..."
@@ -57,17 +59,24 @@ phases:
 
           git add package.json package-lock.json
           git commit -m "Prepare release v${VERSION}"
-          git push --force-with-lease origin "$RELEASE_BRANCH"
-
-          echo "Opening version-update PR into develop..."
-          python3 scripts/prepare_release.py open-pr
+          git push --force-with-lease="refs/heads/${RELEASE_BRANCH}:" origin "$RELEASE_BRANCH"
+          PREPARED_HEAD=$(git rev-parse HEAD)
+          export PREPARED_HEAD
+        else
+          export PREPARED_HEAD="$EXISTING_HEAD"
+        fi
+        if [ "$REUSE" != "1" ]; then
+          echo "Opening release PR into master..."
+          python3 "$TOOLING_DIR/prepare_release.py" open-pr
         fi
         set +e
 
   post_build:
     commands:
       - |
-        if [ -f /tmp/reused ]; then
+        if [ "${CODEBUILD_BUILD_SUCCEEDING}" != "1" ]; then
+          echo "Preparation failed; inspect the draft, release branch and PR before retrying."
+        elif [ -f /tmp/reused ]; then
           echo "Nothing further to do; the existing preparation PR is still up to date."
         else
           . /tmp/prepare_release.env

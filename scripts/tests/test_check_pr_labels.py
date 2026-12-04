@@ -35,10 +35,20 @@ def test_fails_without_version_label(pr_trigger):
 
 
 def test_release_pr_label_bypasses(pr_trigger):
-    with patch.object(cpl, "get_pr_labels", return_value=["release-pr"]):
+    repo = {"full_name": "CMSgov/qpp-shared-logger-node"}
+    pr = {"head": {"ref": "release/v2.2.14", "repo": repo}, "base": {"ref": "master", "repo": repo}}
+    with patch.object(cpl, "get_pr_labels", return_value=["release-pr"]), patch.object(cpl.ReleaseRepository, "get", return_value=pr):
         with pytest.raises(SystemExit) as exc:
             cpl.main()
     assert exc.value.code == 0
+
+
+def test_unrelated_pr_cannot_skip_notes_with_release_label(pr_trigger):
+    pr = {"head": {"ref": "feature"}, "base": {"ref": "develop"}}
+    with patch.object(cpl, "get_pr_labels", return_value=["release-pr"]), patch.object(cpl.ReleaseRepository, "get", return_value=pr), patch.object(cpl.time, "sleep"):
+        with pytest.raises(SystemExit) as exc:
+            cpl.main()
+    assert exc.value.code == 1
 
 
 def test_non_pr_trigger_skips(monkeypatch):

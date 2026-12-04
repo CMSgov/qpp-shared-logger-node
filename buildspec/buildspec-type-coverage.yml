@@ -49,7 +49,7 @@ phases:
       commands:
         - echo "Checking PR labels..."
         - GH_PAT=$REPO_PAT python3 scripts/check_pr_labels.py
-        - echo "Checking release preparation PR..."
+        - echo "Checking stable release and backfill PRs..."
         - GH_PAT=$REPO_PAT python3 scripts/check_release_pr.py
 
     build:
