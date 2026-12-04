@@ -10,7 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 GH_PAT_ARN = "arn:aws:secretsmanager:us-east-1:863249929524:secret:qpp/qppa/github/token/automation-bhLO2e:GITHUB_TOKEN"
-NPM_TOKEN_PARAMETER = "/qpp-data-types/npm-token"  # Existing shared npm credential in both deployed jobs.
+NPM_TOKEN_PARAMETER = "/global/npm_token"  # Shared SSM parameter for both publish jobs.
 
 
 def load_buildspec(name: str) -> dict:
@@ -24,7 +24,7 @@ def all_commands(spec: dict) -> str:
 def test_no_data_types_references():
     forbidden = ("qpp-" + "data-types", "qpp-" + "submissions-api", "--access " + "restricted")
     for path in (ROOT / "buildspec").glob("*.y*ml"):
-        text = path.read_text().replace(NPM_TOKEN_PARAMETER, "")
+        text = path.read_text()
         assert not [value for value in forbidden if value in text], path.name
 
 
@@ -50,7 +50,8 @@ def test_publish_buildspec():
     assert spec["phases"]["install"]["runtime-versions"]["nodejs"] == 22
     assert "npm ci" not in " ".join(spec["phases"]["install"].get("commands", []))
     assert cmds.index('git checkout "$MERGE_SHA"') < cmds.index("npm ci")
-    assert "npm publish --access public" in cmds
+    assert "npm stage publish --access public --tag latest" in cmds
+    assert "npm install --global npm@11.17.0" in cmds
     assert "dispatches" not in cmds
     assert ">> ~/.npmrc" in cmds
     assert "/tmp/build_succeeded" in cmds
@@ -75,7 +76,7 @@ def test_publish_passes_verified_values_to_python(phase, tmp_path):
     stubs = """
 git() { :; }
 npm() {
-    return 43 # An existing verified npm version must not be published again.
+    return 43 # An existing verified npm version must not be staged again.
 }
 jq() { if [ "$2" = .version ]; then echo 2.2.14; else echo @cmsgov/qpp-shared-logger-node; fi; }
 python3() {
@@ -95,22 +96,49 @@ python3() {
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("state,should_publish", [("publish", True), ("resume", False), ("", False), ("unknown", False)])
-def test_publish_shell_fails_closed_on_unknown_registry_state(tmp_path, state, should_publish):
+@pytest.mark.parametrize("state,stage_status,expected_ok,should_finalize", [
+    ("publish", 0, True, False),
+    ("publish", 1, False, False),
+    ("resume", 0, True, True),
+    ("", 0, False, False),
+    ("unknown", 0, False, False),
+])
+def test_publish_shell_gates_finalization_on_public_registry_state(
+    tmp_path, state, stage_status, expected_ok, should_finalize,
+):
     (tmp_path / "publish_release.env").write_text(
         "VERSION=2.2.14\nMERGE_SHA=" + "b" * 40 + "\nRELEASE_ALREADY_PUBLISHED=0\n"
     )
-    [command] = load_buildspec("buildspec-publish.yml")["phases"]["build"]["commands"]
+    phases = load_buildspec("buildspec-publish.yml")["phases"]
     stubs = """
 git() { :; }
-npm() { if [ "$1" = publish ]; then touch published; fi; }
+npm() {
+    case "$1 $2" in
+        'stage publish') touch stage_attempted; return "$STAGE_STATUS" ;;
+        'ci ') : ;;
+        *) return 43 ;;
+    esac
+}
 jq() { if [ "$2" = .version ]; then echo 2.2.14; else echo @cmsgov/qpp-shared-logger-node; fi; }
-python3() { if [ "$2" = check-npm-state ]; then printf '%s' "$REGISTRY_STATE"; fi; }
+python3() {
+    case "$2" in
+        check-npm-state) printf '%s' "$REGISTRY_STATE" ;;
+        finalize-release) touch finalized ;;
+        open-backfill-pr) echo 'https://example.com/backfill' > backfill_pr_url ;;
+    esac
+}
 """
-    result = subprocess.run(["sh", "-c", stubs + command.replace("/tmp/", "./")], cwd=tmp_path,
-                            env={"PATH": os.environ["PATH"], "REGISTRY_STATE": state}, capture_output=True, text=True)
-    assert (result.returncode == 0) is (state in {"publish", "resume"}), result.stdout + result.stderr
-    assert (tmp_path / "published").exists() is should_publish
+    for phase in ("build", "post_build"):
+        [command] = phases[phase]["commands"]
+        result = subprocess.run(
+            ["sh", "-c", stubs + command.replace("/tmp/", "./")], cwd=tmp_path,
+            env={"PATH": os.environ["PATH"], "REGISTRY_STATE": state, "STAGE_STATUS": str(stage_status)},
+            capture_output=True, text=True,
+        )
+        assert (result.returncode == 0) is expected_ok, result.stdout + result.stderr
+    assert (tmp_path / "stage_attempted").exists() is (state == "publish")
+    assert (tmp_path / "finalized").exists() is should_finalize
+    assert (tmp_path / "backfill_pr_url").exists() is should_finalize
 
 
 @pytest.mark.parametrize("shell", ["sh", pytest.param("dash", marks=pytest.mark.skipif(
@@ -135,7 +163,9 @@ def test_publish_beta_buildspec():
     spec = load_buildspec("buildspec-publish-beta.yml")
     cmds = all_commands(spec)
     assert spec["env"] == {"parameter-store": {"NPM_TOKEN": NPM_TOKEN_PARAMETER}}
-    assert "npm publish --tag beta --access public" in cmds
+    assert "npm stage publish --tag beta --access public" in cmds
+    assert "npm install --global npm@11.17.0" in cmds
+    assert "available for testing" not in cmds
     assert 'npm version "$BETA_VERSION" --no-git-tag-version' in cmds
     assert "git push" not in cmds and "git commit" not in cmds
     assert ">> ~/.npmrc" in cmds and "> .npmrc" not in cmds

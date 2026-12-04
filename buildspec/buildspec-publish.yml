@@ -2,12 +2,12 @@ version: 0.2
 
 # Job 2 of 2. Triggered automatically by a merged preparation PR (release/vX.Y.Z
 # -> master, labeled release-pr). This job verifies that merge, checks
-# out the exact merge commit, publishes to npm, then tags/finalizes the
-# preserved GitHub draft and opens a master-to-develop backfill PR.
+# out the exact merge commit and stages the package on npm. After manual
+# npm approval, a retry tags/finalizes the draft and opens the backfill PR.
 
 env:
   parameter-store:
-    NPM_TOKEN: "/qpp-data-types/npm-token"
+    NPM_TOKEN: "/global/npm_token"
     
   secrets-manager:
     GH_PAT: "arn:aws:secretsmanager:us-east-1:863249929524:secret:qpp/qppa/github/token/automation-bhLO2e:GITHUB_TOKEN"
@@ -17,6 +17,8 @@ phases:
     runtime-versions:
       nodejs: 22
       python: 3.12
+    commands:
+      - npm install --global npm@11.17.0 --registry=https://registry.npmjs.org
 
   pre_build:
     commands:
@@ -57,7 +59,7 @@ phases:
               ;;
             *)
               echo "ERROR: no PR_NUMBER supplied and CODEBUILD_WEBHOOK_TRIGGER ('${CODEBUILD_WEBHOOK_TRIGGER}') is not a PR trigger."
-              echo "Publication requires a verified merged preparation PR; refusing to proceed without one."
+              echo "Staging and finalization require a verified merged preparation PR."
               exit 1
               ;;
           esac
@@ -95,7 +97,7 @@ phases:
         fi
 
         if [ "$NPM_STATE" = "resume" ]; then
-          echo "Skipping npm publish (already published for this exact commit)."
+          echo "Skipping npm staging (already published for this exact commit)."
         elif [ "$RELEASE_ALREADY_PUBLISHED" = "1" ]; then
           echo "ERROR: GitHub release v${VERSION} is already published but its npm version is missing."
           exit 1
@@ -103,8 +105,10 @@ phases:
           npm ci
           git diff --exit-code HEAD
           python3 /tmp/publish_tooling/publish_release.py verify-npm-publish
-          echo "Publishing to NPM..."
-          npm publish --access public --tag latest --registry=https://registry.npmjs.org
+          echo "Staging on npm for manual approval..."
+          npm stage publish --access public --tag latest --registry=https://registry.npmjs.org
+          touch /tmp/staged_for_approval
+          exit 0
         fi
         touch /tmp/build_succeeded
 
@@ -112,13 +116,18 @@ phases:
     commands:
       - |
         set -e
-        if [ ! -f /tmp/build_succeeded ]; then
+        if [ ! -f /tmp/build_succeeded ] && [ ! -f /tmp/staged_for_approval ]; then
           echo "ERROR: build phase did not complete successfully; skipping tag/release/backfill PR/notifications."
           exit 1
         fi
         set -a
         . /tmp/publish_release.env
         set +a
+
+        if [ -f /tmp/staged_for_approval ]; then
+          echo "v${VERSION} at ${MERGE_SHA} is staged, not published. Approve on npmjs with 2FA, then retry with PR_NUMBER=${PR_NUMBER}."
+          exit 0
+        fi
 
         if [ "$RELEASE_ALREADY_PUBLISHED" != "1" ]; then
           echo "Creating tag and finalizing the GitHub release..."
