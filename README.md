@@ -160,19 +160,9 @@ $ npm run lint      # run eslint to check code
 
 ## Release Process
 
-The release process is semi-automated via github actions. A number of steps are necessarily left manual (such as versioning) and require intervention from the user.
-
-1. Create a release branch `release/*` either off of `master` to pull all changes, or by cherry-picking only certain changes.
-
-2. Bump the `version` using `npm version <patch | minor | major>`.
-
-3. Push the release branch to github.
-
-4. Github actions will automatically [create a release](https://github.com/CMSgov/qpp-shared-logger-node/releases/) and tag based off the version in `package.json`.
-
-5. Review the draft release page and publish it as a pre-release.
-
-5. Github actions will automatically publish a package to npm. Additionally, a new pull request will be created to backfill `master` from `release` if necessary.
+Stable releases are cut from `develop`. A reviewed release PR into `master` triggers npm publication, and CodeBuild opens a backfill PR into `develop` afterward.
+Ordinary PRs into `develop` need a `notes:*` label and a `version:*` label; release and backfill PRs use `release-pr`.
+See the [release runbook](docs/RELEASE_PROCESS.md) for stable releases, beta releases, and recovery steps.
 
 ## Want to Contribute?
 
@@ -200,5 +190,3 @@ See the [formal LICENSE file](/LICENSE).
 * https://www.npmjs.com/package/winston
 * https://www.npmjs.com/package/morgan
 * https://github.com/i0natan/nodebestpractices/blob/master/sections/production/setnodeenv.md
-
-

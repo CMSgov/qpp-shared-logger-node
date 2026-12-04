@@ -1,0 +1,148 @@
+version: 0.2
+
+# Job 2 of 2. Triggered automatically by a merged preparation PR (release/vX.Y.Z
+# -> master, labeled release-pr). This job verifies that merge, checks
+# out the exact merge commit and stages the package on npm. After manual
+# npm approval, a retry tags/finalizes the draft and opens the backfill PR.
+
+env:
+  parameter-store:
+    NPM_TOKEN: "/global/npm_token"
+    
+  secrets-manager:
+    GH_PAT: "arn:aws:secretsmanager:us-east-1:863249929524:secret:qpp/qppa/github/token/automation-bhLO2e:GITHUB_TOKEN"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 22
+      python: 3.12
+    commands:
+      - npm install --global npm@11.17.0 --registry=https://registry.npmjs.org
+
+  pre_build:
+    commands:
+      - echo "Running preflight checks..."
+      - |
+        set -e
+        HTTP_STATUS=$(curl -s -o /tmp/preflight_repo.json -w "%{http_code}" \
+          -H "Authorization: Bearer ${GH_PAT}" \
+          -H "Accept: application/vnd.github+json" \
+          https://api.github.com/repos/CMSgov/qpp-shared-logger-node)
+        if [ "$HTTP_STATUS" != "200" ]; then
+          echo "PREFLIGHT FAILED: GH_PAT could not authenticate to the GitHub API (HTTP $HTTP_STATUS)."
+          cat /tmp/preflight_repo.json
+          exit 1
+        fi
+
+        git remote set-url origin "https://x-access-token:${GH_PAT}@github.com/CMSgov/qpp-shared-logger-node.git"
+        echo "Preflight checks passed. (pull-requests:write permission is validated when the backfill PR is opened.)"
+      - echo "Configuring npm registry..."
+      - |
+        # Write auth to the user-level .npmrc (not the repo's tracked .npmrc)
+        # so it survives the commit checkout below
+        echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" >> ~/.npmrc
+      - echo "Configuring git..."
+      - git config user.name "CodeBuild"
+      - git config user.email "codebuild@cms.gov"
+      - echo "Resolving triggering PR number..."
+      - |
+        set -e
+        if [ -n "${PR_NUMBER}" ]; then
+          echo "Using manually supplied PR_NUMBER=${PR_NUMBER}."
+        else
+          case "${CODEBUILD_WEBHOOK_TRIGGER}" in
+            pr/*)
+              PR_NUMBER="${CODEBUILD_WEBHOOK_TRIGGER#pr/}"
+              export PR_NUMBER
+              echo "Resolved PR_NUMBER=${PR_NUMBER} from CODEBUILD_WEBHOOK_TRIGGER."
+              ;;
+            *)
+              echo "ERROR: no PR_NUMBER supplied and CODEBUILD_WEBHOOK_TRIGGER ('${CODEBUILD_WEBHOOK_TRIGGER}') is not a PR trigger."
+              echo "Staging and finalization require a verified merged preparation PR."
+              exit 1
+              ;;
+          esac
+        fi
+      - echo "Verifying merged preparation PR..."
+      - python3 scripts/publish_release.py verify > /tmp/publish_release.env
+      - cat /tmp/publish_release.env
+      - mkdir /tmp/publish_tooling && cp scripts/*.py /tmp/publish_tooling/
+
+  build:
+    commands:
+      - |
+        set -e
+        set -a
+        . /tmp/publish_release.env
+        set +a
+
+        echo "Fetching master and checking out the exact merge commit ${MERGE_SHA}..."
+        git fetch origin master
+        git cat-file -e "$MERGE_SHA^{commit}" 2>/dev/null || git fetch origin "$MERGE_SHA"
+        git checkout "$MERGE_SHA"
+
+        echo "Verifying package.json version matches the verified PR's version..."
+        PKG_VERSION=$(jq -r '.version' package.json)
+        if [ "$PKG_VERSION" != "$VERSION" ] || [ "$(jq -er '.name' package.json)" != "@cmsgov/qpp-shared-logger-node" ]; then
+          echo "ERROR: package.json version ($PKG_VERSION) does not match the verified PR version ($VERSION)."
+          exit 1
+        fi
+
+        echo "Checking npm registry for an existing v${VERSION}..."
+        NPM_STATE=$(python3 /tmp/publish_tooling/publish_release.py check-npm-state)
+        if [ "$NPM_STATE" != "publish" ] && [ "$NPM_STATE" != "resume" ]; then
+          echo "ERROR: could not determine the npm version state."
+          exit 1
+        fi
+
+        if [ "$NPM_STATE" = "resume" ]; then
+          echo "Skipping npm staging (already published for this exact commit)."
+        elif [ "$RELEASE_ALREADY_PUBLISHED" = "1" ]; then
+          echo "ERROR: GitHub release v${VERSION} is already published but its npm version is missing."
+          exit 1
+        else
+          npm ci
+          git diff --exit-code HEAD
+          python3 /tmp/publish_tooling/publish_release.py verify-npm-publish
+          echo "Staging on npm for manual approval..."
+          npm stage publish --access public --tag latest --registry=https://registry.npmjs.org
+          touch /tmp/staged_for_approval
+          exit 0
+        fi
+        touch /tmp/build_succeeded
+
+  post_build:
+    commands:
+      - |
+        set -e
+        if [ ! -f /tmp/build_succeeded ] && [ ! -f /tmp/staged_for_approval ]; then
+          echo "ERROR: build phase did not complete successfully; skipping tag/release/backfill PR/notifications."
+          exit 1
+        fi
+        set -a
+        . /tmp/publish_release.env
+        set +a
+
+        if [ -f /tmp/staged_for_approval ]; then
+          echo "v${VERSION} at ${MERGE_SHA} is staged, not published. Approve on npmjs with 2FA, then retry with PR_NUMBER=${PR_NUMBER}."
+          exit 0
+        fi
+
+        if [ "$RELEASE_ALREADY_PUBLISHED" != "1" ]; then
+          echo "Creating tag and finalizing the GitHub release..."
+          python3 /tmp/publish_tooling/publish_release.py finalize-release
+        fi
+
+        echo "Syncing the published master commit back into develop via PR..."
+        python3 /tmp/publish_tooling/publish_release.py open-backfill-pr
+        BACKFILL_PR_URL=$(cat /tmp/backfill_pr_url)
+
+        if [ -n "${SLACK_WEBHOOK_URL}" ]; then
+          curl -s -X POST -H 'Content-type: application/json' \
+            --data "{\"channel\":\"p-qppsf-api\",\"username\":\"releaseNotify\",\"text\":\"\`qpp-shared-logger-node\` v${VERSION} published to npm. Master-to-develop backfill: ${BACKFILL_PR_URL}\"}" \
+            "${SLACK_WEBHOOK_URL}"
+          echo "Slack notification sent"
+        fi
+
+        echo "Publish completed for version $VERSION on $(date)"
