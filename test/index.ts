@@ -584,7 +584,7 @@ describe('sharedLogger', function () {
             let sandbox;
             before(function () {
                 const maskTins = winston.format((info) => {
-                    if (info.piitest) {
+                    if (typeof info.piitest === 'string') {
                         const tinRegex = RegExp('\\b(\\d-?){9}\\b', 'g');
                         info.piitest = info.piitest.replace(
                             tinRegex,
