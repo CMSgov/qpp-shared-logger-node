@@ -160,8 +160,8 @@ $ npm run lint      # run eslint to check code
 
 ## Release Process
 
-Releases run through AWS CodeBuild from `develop`.
-PRs into `develop` need a `notes:*` label and a `version:*` label; automated release PRs use `release-pr`.
+Stable releases are cut from `develop`. A reviewed release PR into `master` triggers npm publication, and CodeBuild opens a backfill PR into `develop` afterward.
+Ordinary PRs into `develop` need a `notes:*` label and a `version:*` label; release and backfill PRs use `release-pr`.
 See the [release runbook](docs/RELEASE_PROCESS.md) for stable releases, beta releases, and recovery steps.
 
 ## Want to Contribute?
@@ -190,4 +190,3 @@ See the [formal LICENSE file](/LICENSE).
 * https://www.npmjs.com/package/winston
 * https://www.npmjs.com/package/morgan
 * https://github.com/i0natan/nodebestpractices/blob/master/sections/production/setnodeenv.md
-

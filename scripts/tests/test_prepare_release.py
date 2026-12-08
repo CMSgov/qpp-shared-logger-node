@@ -5,6 +5,13 @@ import pytest
 import prepare_release as pr
 
 
+def test_prepare_opens_release_against_master():
+    payload = pr.preparation_pr_payload("2.2.14", "a" * 40, "https://example.test/draft", "Notes", 7)
+    assert payload["base"] == "master"
+    assert payload["head"] == "release/v2.2.14"
+    assert "<!-- draft-id: 7 -->" in payload["body"]
+
+
 def test_constants_come_from_release_config():
     assert (pr.OWNER, pr.REPO, pr.BASE_BRANCH, pr.RELEASE_PR_LABEL) == (
         "CMSgov", "qpp-shared-logger-node", "develop", "release-pr"
@@ -39,12 +46,16 @@ def test_select_eligible_draft_rejects_none():
 def test_reusing_preparation_repairs_missing_label(monkeypatch, capsys):
     monkeypatch.setenv("GH_PAT", "token")
     sha = "a" * 40
-    draft = {"draft": True, "target_commitish": "develop", "tag_name": "v2.2.14"}
-    existing = {"number": 5, "body": f"<!-- source-sha: {sha} -->", "html_url": "url", "labels": []}
+    draft = {"id": 7, "draft": True, "target_commitish": "develop", "tag_name": "v2.2.14", "body": f"Notes\n\n<!-- source-sha: {sha} -->"}
+    payload = pr.preparation_pr_payload("2.2.14", sha, "url", "Notes", 7)
+    existing = {"number": 5, "head": {"ref": "release/v2.2.14", "sha": "b" * 40}, "body": payload["body"], "html_url": "url", "labels": []}
     with (
-        patch.object(pr, "get_releases", return_value=[draft]),
-        patch.object(pr, "get_branch_sha", return_value=sha),
-        patch.object(pr, "find_open_prep_pr", return_value=existing),
+        patch.object(pr.ReleaseRepository, "releases", return_value=[draft]),
+        patch.object(pr.ReleaseRepository, "branch", return_value=sha),
+        patch.object(pr.ReleaseRepository, "ready", return_value=("2.2.13", sha, False)),
+        patch.object(pr.ReleaseRepository, "open_releases", return_value=[existing]),
+        patch.object(pr.ReleaseRepository, "commit", return_value={"parents": [{"sha": sha}]}),
+        patch.object(pr, "check_only_version_files_changed", return_value=[]),
         patch.object(pr, "_api_request", return_value=(200, [{"name": "release-pr"}])) as request,
     ):
         pr.cmd_select()

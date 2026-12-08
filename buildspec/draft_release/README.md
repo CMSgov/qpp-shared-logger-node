@@ -59,6 +59,7 @@ uv sync
 ```bash
 cd buildspec/draft_release
 export GITHUB_TOKEN=your_github_token_here
+export PYTHONPATH="$(cd ../../scripts && pwd)"
 uv run python -m draft_release
 ```
 
@@ -77,6 +78,8 @@ uv run python -m draft_release --debug
 - `GITHUB_OWNER`: GitHub repository owner (default: `CMSgov`).
 - `GITHUB_REPO`: GitHub repository name (default: `qpp-shared-logger-node`).
 - `RELEASE_BASE_BRANCH`: branch targeted by draft releases (default: `develop`).
+- `RELEASE_MAIN_BRANCH`: stable release branch checked against npm (default: `master`).
+- `PYTHONPATH`: the logger repository's `scripts/` directory, which provides the shared release validation. The CodeBuild buildspec sets it automatically.
 
 ## Configuration
 
@@ -112,13 +115,10 @@ version-resolver:
 
 ## How It Works
 
-1. **Fetch Releases**: Gets all releases from GitHub API
-2. **Delete Drafts**: Removes existing draft releases
-3. **Find Last Release**: Identifies highest published semver version
-4. **Fetch PRs**: Gets closed PRs merged since last release
-5. **Resolve Version**: Determines bump type from PR labels (major > minor > patch)
-6. **Build Changelog**: Groups PRs by category labels
-7. **Create Release**: Creates new draft release with generated notes
+1. Preserve the active release PR's draft. If publication or backfill is pending, defer drafting.
+2. Verify the last stable version against npm and GitHub, and pin the current `develop` commit.
+3. Use commit ancestry to find merged `develop` PRs in that snapshot that have not shipped. Exclude release and backfill PRs.
+4. Resolve the bump from labels, build the changelog, and create or reuse an unpublished draft with the pinned SHA. With no unshipped changes, create no draft.
 
 ## PR Labels
 

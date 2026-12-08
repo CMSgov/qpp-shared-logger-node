@@ -1,16 +1,17 @@
 version: 0.2
 
-# Manual job: publish a prerelease from develop without changing any git refs on GitHub.
+# Manual job: stage a prerelease from develop without changing any GitHub refs.
 env:
   parameter-store:
-    # NPM_TOKEN: "/qpp-shared-logger-node/npm-token"
-    NPM_TOKEN: "/qpp-data-types/npm-token"
+    NPM_TOKEN: "/global/npm_token"
 
 phases:
   install:
     runtime-versions:
       nodejs: 22
       python: 3.12
+    commands:
+      - npm install --global npm@11.17.0 --registry=https://registry.npmjs.org
 
   pre_build:
     commands:
@@ -45,13 +46,14 @@ phases:
     commands:
       - npm ci
       - npm version "$BETA_VERSION" --no-git-tag-version
-      - npm publish --tag beta --access public
+      - npm stage publish --tag beta --access public --registry=https://registry.npmjs.org
+      - 'echo "${BETA_VERSION} is staged. Approve on npmjs with 2FA to make it available under the beta dist-tag."'
 
   post_build:
     commands:
       - |
         if [ "$CODEBUILD_BUILD_SUCCEEDING" = "1" ] && [ -n "$SLACK_WEBHOOK_URL" ]; then
           curl -s -X POST -H 'Content-type: application/json' \
-            --data "{\"channel\":\"p-qppsf-api\",\"username\":\"releaseNotify\",\"text\":\"\`qpp-shared-logger-node\` has a new beta version available for testing: ${BETA_VERSION}\"}" \
+            --data "{\"channel\":\"p-qppsf-api\",\"username\":\"releaseNotify\",\"text\":\"\`qpp-shared-logger-node\` beta ${BETA_VERSION} is staged and awaiting manual approval on npmjs.\"}" \
             "$SLACK_WEBHOOK_URL"
         fi

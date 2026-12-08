@@ -71,7 +71,8 @@ def main() -> int:
             branch=os.environ.get("RELEASE_BASE_BRANCH") or "develop",
         )
         release_url = drafter.run(debug=debug)
-        print(f"Created draft release: {release_url}")
+        if release_url:
+            print(f"Current draft release: {release_url}")
         return 0
     except ReleaseDrafterError as e:
         print(f"ERROR: {e}", file=sys.stderr)

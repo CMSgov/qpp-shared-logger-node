@@ -10,6 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 GH_PAT_ARN = "arn:aws:secretsmanager:us-east-1:863249929524:secret:qpp/qppa/github/token/automation-bhLO2e:GITHUB_TOKEN"
+NPM_TOKEN_PARAMETER = "/global/npm_token"  # Shared SSM parameter for both publish jobs.
 
 
 def load_buildspec(name: str) -> dict:
@@ -45,38 +46,37 @@ def test_prepare_release_buildspec():
 def test_publish_buildspec():
     spec = load_buildspec("buildspec-publish.yml")
     cmds = all_commands(spec)
-    assert spec["env"]["parameter-store"]["NPM_TOKEN"] == "/qpp-shared-logger-node/npm-token"
+    assert spec["env"]["parameter-store"]["NPM_TOKEN"] == NPM_TOKEN_PARAMETER
     assert spec["phases"]["install"]["runtime-versions"]["nodejs"] == 22
     assert "npm ci" not in " ".join(spec["phases"]["install"].get("commands", []))
     assert cmds.index('git checkout "$MERGE_SHA"') < cmds.index("npm ci")
-    assert "npm publish --access public" in cmds
+    assert "npm stage publish --access public --tag latest" in cmds
+    assert "npm install --global npm@11.17.0" in cmds
     assert "dispatches" not in cmds
     assert ">> ~/.npmrc" in cmds
     assert "/tmp/build_succeeded" in cmds
+    assert "git fetch origin master" in cmds
+    assert "open-backfill-pr" in cmds and "git push" not in cmds
 
 
 @pytest.mark.parametrize("phase", ["build", "post_build"])
 def test_publish_passes_verified_values_to_python(phase, tmp_path):
     verified = {
         "VERSION": "2.2.14", "MERGE_SHA": "b" * 40, "RELEASE_ID": "9",
-        "RELEASE_TAG": "v2.2.14", "RELEASE_ALREADY_PUBLISHED": "0",
+        "BASE_SHA": "a" * 40, "RELEASE_TAG": "v2.2.14", "RELEASE_ALREADY_PUBLISHED": "0",
     }
     (tmp_path / "publish_release.env").write_text(
         "".join(f"{key}={value}\n" for key, value in verified.items())
     )
     (tmp_path / "build_succeeded").touch()
-    (tmp_path / "promotion_pr_url").write_text("https://example.com/promotion")
+    (tmp_path / "backfill_pr_url").write_text("https://example.com/backfill")
     spec = load_buildspec("buildspec-publish.yml")
     [command] = spec["phases"][phase]["commands"]
     # Stub external operations while requiring a real child process to see the verified values.
     stubs = """
 git() { :; }
 npm() {
-    case "$3" in
-        version) echo 2.2.14 ;;
-        gitHead) echo "$EXPECTED_SHA" ;;
-        *) return 43 ;; # An existing verified npm version must not be published again.
-    esac
+    return 43 # An existing verified npm version must not be staged again.
 }
 jq() { if [ "$2" = .version ]; then echo 2.2.14; else echo @cmsgov/qpp-shared-logger-node; fi; }
 python3() {
@@ -84,7 +84,6 @@ python3() {
         test "$RELEASE_ID" = 9 && test "$RELEASE_TAG" = v2.2.14 &&
         test "$RELEASE_ALREADY_PUBLISHED" = 0' || return 42
     if [ "$2" = check-npm-state ]; then
-        sh -c 'test "$NPM_GIT_HEAD" = "$EXPECTED_SHA"' || return 42
         echo resume
     fi
 }
@@ -95,6 +94,51 @@ python3() {
         capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("state,stage_status,expected_ok,should_finalize", [
+    ("publish", 0, True, False),
+    ("publish", 1, False, False),
+    ("resume", 0, True, True),
+    ("", 0, False, False),
+    ("unknown", 0, False, False),
+])
+def test_publish_shell_gates_finalization_on_public_registry_state(
+    tmp_path, state, stage_status, expected_ok, should_finalize,
+):
+    (tmp_path / "publish_release.env").write_text(
+        "VERSION=2.2.14\nMERGE_SHA=" + "b" * 40 + "\nRELEASE_ALREADY_PUBLISHED=0\n"
+    )
+    phases = load_buildspec("buildspec-publish.yml")["phases"]
+    stubs = """
+git() { :; }
+npm() {
+    case "$1 $2" in
+        'stage publish') touch stage_attempted; return "$STAGE_STATUS" ;;
+        'ci ') : ;;
+        *) return 43 ;;
+    esac
+}
+jq() { if [ "$2" = .version ]; then echo 2.2.14; else echo @cmsgov/qpp-shared-logger-node; fi; }
+python3() {
+    case "$2" in
+        check-npm-state) printf '%s' "$REGISTRY_STATE" ;;
+        finalize-release) touch finalized ;;
+        open-backfill-pr) echo 'https://example.com/backfill' > backfill_pr_url ;;
+    esac
+}
+"""
+    for phase in ("build", "post_build"):
+        [command] = phases[phase]["commands"]
+        result = subprocess.run(
+            ["sh", "-c", stubs + command.replace("/tmp/", "./")], cwd=tmp_path,
+            env={"PATH": os.environ["PATH"], "REGISTRY_STATE": state, "STAGE_STATUS": str(stage_status)},
+            capture_output=True, text=True,
+        )
+        assert (result.returncode == 0) is expected_ok, result.stdout + result.stderr
+    assert (tmp_path / "stage_attempted").exists() is (state == "publish")
+    assert (tmp_path / "finalized").exists() is should_finalize
+    assert (tmp_path / "backfill_pr_url").exists() is should_finalize
 
 
 @pytest.mark.parametrize("shell", ["sh", pytest.param("dash", marks=pytest.mark.skipif(
@@ -118,8 +162,10 @@ def test_beta_version_validation(version, ok, shell):
 def test_publish_beta_buildspec():
     spec = load_buildspec("buildspec-publish-beta.yml")
     cmds = all_commands(spec)
-    assert spec["env"] == {"parameter-store": {"NPM_TOKEN": "/qpp-shared-logger-node/npm-token"}}
-    assert "npm publish --tag beta --access public" in cmds
+    assert spec["env"] == {"parameter-store": {"NPM_TOKEN": NPM_TOKEN_PARAMETER}}
+    assert "npm stage publish --tag beta --access public" in cmds
+    assert "npm install --global npm@11.17.0" in cmds
+    assert "available for testing" not in cmds
     assert 'npm version "$BETA_VERSION" --no-git-tag-version' in cmds
     assert "git push" not in cmds and "git commit" not in cmds
     assert ">> ~/.npmrc" in cmds and "> .npmrc" not in cmds
@@ -127,7 +173,7 @@ def test_publish_beta_buildspec():
 
 
 def test_pr_build_runs_release_checks_with_gh_pat():
-    spec = load_buildspec("qpp_shared_logger_pr_build.yaml")
+    spec = load_buildspec("buildspec-type-coverage.yml")
     pre = " ".join(spec["phases"]["pre_build"]["commands"])
     assert "GH_PAT=$REPO_PAT python3 scripts/check_pr_labels.py" in pre
     assert "GH_PAT=$REPO_PAT python3 scripts/check_release_pr.py" in pre
@@ -136,7 +182,7 @@ def test_pr_build_runs_release_checks_with_gh_pat():
 
 
 def test_pr_build_runs_release_tooling_tests():
-    spec = load_buildspec("qpp_shared_logger_pr_build.yaml")
+    spec = load_buildspec("buildspec-type-coverage.yml")
     build = " ".join(spec["phases"]["build"]["commands"])
     assert "uv run --with pytest --with pyyaml pytest scripts/tests" in build
     assert "(cd buildspec/draft_release && uv sync --frozen --extra dev && uv run pytest)" in build
