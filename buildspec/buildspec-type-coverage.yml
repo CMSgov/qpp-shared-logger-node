@@ -16,7 +16,9 @@ phases:
     install:
       runtime-versions:
         nodejs: 24
+        python: 3.12
       commands:
+        - pip install uv
         - echo "Installing Node.js dependencies..."
         - npm ci
         - echo "Node version:"; node -v
@@ -43,9 +45,18 @@ phases:
             "${BRANCH_STATUS_URL}/${CODEBUILD_RESOLVED_SOURCE_VERSION}" \
             -d "${CURL_PAYLOAD}"
 
+    pre_build:
+      commands:
+        - echo "Checking PR labels..."
+        - GH_PAT=$REPO_PAT python3 scripts/check_pr_labels.py
+        - echo "Checking stable release and backfill PRs..."
+        - GH_PAT=$REPO_PAT python3 scripts/check_release_pr.py
+
     build:
       commands:
         - echo "...Starting build phase..."
+        - uv run --with pytest --with pyyaml pytest scripts/tests
+        - (cd buildspec/draft_release && uv sync --frozen --extra dev && uv run pytest)
         - echo "Running linter (ESLint)..."
         - npm run lint
         - echo "✓ Linting passed"

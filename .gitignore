@@ -6,3 +6,8 @@ node_modules
 coverage
 build
 .vscode
+__pycache__/
+.venv/
+.pytest_cache/
+*.egg-info/
+.openchamber
