@@ -1,0 +1,4 @@
+# disable this hook if in CI environment
+if [[ $CI -eq 1 ]] ; then exit ; fi
+
+gitleaks --verbose --redact

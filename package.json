@@ -13,35 +13,37 @@
   "dependencies": {
     "lodash": "^4.18.1",
     "morgan": "^1.10.1",
-    "rotating-file-stream": "^3.1.0",
+    "rotating-file-stream": "^4.0.0",
     "winston": "^3.10.0",
-    "winston-daily-rotate-file": "^4.7.1",
+    "winston-daily-rotate-file": "^5.0.0",
     "winston-splunk-httplogger": "^3.1.8",
     "winston-transport": "^4.5.0"
   },
   "devDependencies": {
-    "@snyk/protect": "^1.1300.1",
-    "@types/chai": "^4.3.5",
+    "@eslint/js": "^10.0.1",
+    "@snyk/protect": "^1.1309.0",
+    "@types/chai": "^5.2.3",
     "@types/mocha": "^10.0.1",
     "@types/morgan": "^1.9.4",
-    "@types/node": "^20.11.1",
-    "@typescript-eslint/parser": "^6.1.0",
-    "chai": "^4.3.7",
-    "eslint": "^8.45.0",
-    "eslint-config-prettier": "^8.8.0",
+    "@types/node": "^24.1.0",
+    "@typescript-eslint/parser": "^8.74.0",
+    "chai": "^6.3.0",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
     "eslint-plugin-prettier": "^5.0.0",
-    "husky": "^8.0.3",
+    "globals": "^17.15.0",
+    "husky": "^9.1.7",
     "mocha": "^12.0.0",
     "moment": "^2.29.4",
     "nyc": "^18.0.0",
-    "prettier": "^3.0.0",
-    "rimraf": "^5.0.1",
-    "sinon": "^15.2.0",
-    "snyk": "^1.1192.0",
+    "prettier": "^3.10.2",
+    "rimraf": "^6.1.4",
+    "sinon": "^22.1.0",
+    "snyk": "^1.1309.0",
     "ts-node": "^10.9.1",
     "ts-node-dev": "^2.0.0",
     "tsconfig-paths": "^4.2.0",
-    "typescript": "^5.1.6"
+    "typescript": "~6.0.3"
   },
   "scripts": {
     "format": "prettier --write '{src,test}/**/*.ts'",
@@ -51,12 +53,7 @@
     "ts-node": "ts-node",
     "prepublishOnly": "rimraf ./build && npm run tsc",
     "snyk-protect": "snyk-protect",
-    "prepare": "npm run snyk-protect && npm run tsc"
-  },
-  "husky": {
-    "hooks": {
-      "pre-commit": "gitleaks --verbose --redact"
-    }
+    "prepare": "npm run snyk-protect && npm run tsc && husky"
   },
   "keywords": [
     "QPP",
