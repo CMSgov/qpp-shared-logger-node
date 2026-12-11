@@ -181,7 +181,7 @@ See the [formal LICENSE file](/LICENSE).
 
 ## QPP Shared Logger Node Usage By QPP Teams
 - QPPA
-- Self Nomination
+- Eligibility
 
 ## Resources
 * https://jira.cms.gov/browse/QPPELIG-130

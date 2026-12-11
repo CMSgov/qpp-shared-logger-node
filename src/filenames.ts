@@ -14,11 +14,12 @@ export function accessLogFilename(options: Options) {
  * @return {Function}         a fn to build the filename based on date and index
  */
 export function accessLogFilenameGenerator(options: Options) {
-    return function (time, index) {
+    return function (args: { time: Date; index: number } | null) {
         const prefix = accessLogFilename(options);
-        if (!time) {
+        if (!args) {
             return `${prefix}.log`;
         }
+        const { time, index } = args;
         function pad(num) {
             return (num > 9 ? '' : '0') + num;
         }

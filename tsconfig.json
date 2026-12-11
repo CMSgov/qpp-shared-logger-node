@@ -9,13 +9,16 @@
       "dom"
     ],
     "module": "commonjs",
-    "moduleResolution": "node",
+    "moduleResolution": "bundler",
     "allowJs": true,
     "esModuleInterop": true,
     "maxNodeModuleJsDepth": 2,
     "experimentalDecorators": true,
     "emitDecoratorMetadata": true,
     "resolveJsonModule": true,
+    "types": ["node", "mocha"],
+    "strict": false,
+    "skipLibCheck": true,
     "sourceMap": true,
     "typeRoots": [
       "./@types",
